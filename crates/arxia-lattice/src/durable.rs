@@ -399,6 +399,7 @@ impl<S: StorageBackend> DurableWallet<S> {
                 settlements: &settlements,
                 batches: &batches,
                 batch_settlements: &batch_settlements,
+                bodies_on_storage: true,
             },
             blocks,
         )?;
@@ -419,6 +420,10 @@ impl<S: StorageBackend> DurableWallet<S> {
             let second = from_compact_bytes(&pair[1]).map_err(|_| undecodable())?;
             wallet.ingest_equivocation(&EquivocationProof::new(first, second)?)?;
         }
+
+        // The settled history stays on storage; memory keeps what the
+        // ledger rules need from here on (see `Ledger::prune`).
+        wallet.prune_all();
 
         Ok(Self {
             wallet,
@@ -672,14 +677,10 @@ impl<S: StorageBackend> DurableWallet<S> {
         confirmations: &[WitnessConfirmation],
     ) -> Result<(), ArxiaError> {
         self.ready()?;
-        self.wallet.ingest_settlement(block, confirmations)?;
+        let kept = self.wallet.ingest_settlement_kept(block, confirmations)?;
+        self.wallet.prune(&block.account);
         let outcome = (|| {
             let hash = hex::decode(&block.hash).map_err(ArxiaError::HexDecode)?;
-            let kept = self
-                .wallet
-                .ledger()
-                .settlement_for(&block.hash)
-                .unwrap_or_default();
             let entries: Vec<(Vec<u8>, Vec<u8>)> = kept
                 .iter()
                 .enumerate()
@@ -744,6 +745,7 @@ impl<S: StorageBackend> DurableWallet<S> {
     ) -> Result<(), ArxiaError> {
         self.ready()?;
         self.wallet.ingest_batch_settlement(block, header, proof)?;
+        self.wallet.prune(&block.account);
         let outcome = (|| {
             let mut key = BATCH_SETTLEMENT_PREFIX.to_vec();
             key.extend_from_slice(&hex::decode(&block.hash).map_err(ArxiaError::HexDecode)?);
@@ -900,5 +902,93 @@ impl<S: StorageBackend> DurableWallet<S> {
                 Err(error)
             }
         }
+    }
+}
+
+impl<S: StorageBackend> DurableWallet<S> {
+    /// The confirmations that settled the block with this hash, read from
+    /// storage: the ledger keeps only that the block is settled (see
+    /// [`crate::Ledger::keep_bodies`]). Empty if it is not settled by
+    /// confirmations.
+    pub fn settlement_confirmations(&self, block_hash: &str) -> Vec<WitnessConfirmation> {
+        crate::bundle::Bodies::confirmations(self, block_hash)
+    }
+
+    /// The batch certificate with this header hash, read from storage (the
+    /// ledger keeps its header; see [`crate::Ledger::keep_bodies`]).
+    pub fn batch_certificate(&self, header_hash: &[u8; 32]) -> Option<BatchCertificate> {
+        if let Some(certificate) = self.wallet.ledger().batch(header_hash) {
+            return Some(certificate.clone());
+        }
+        self.wallet.ledger().batch_header(header_hash)?;
+        let mut key = BATCH_PREFIX.to_vec();
+        key.extend_from_slice(header_hash);
+        let record = self.storage.get(&key).ok()??;
+        BatchCertificate::from_bytes(&record).ok()
+    }
+}
+
+impl<S: StorageBackend> crate::bundle::Bodies for DurableWallet<S> {
+    fn confirmations(&self, block_hash: &str) -> Vec<WitnessConfirmation> {
+        let ledger = self.wallet.ledger();
+        if ledger.keeps_bodies() || ledger.settlement_for(block_hash).is_none() {
+            return crate::bundle::Bodies::confirmations(ledger, block_hash);
+        }
+        let Ok(hash) = hex::decode(block_hash) else {
+            return Vec::new();
+        };
+        let mut prefix = SETTLEMENT_PREFIX.to_vec();
+        prefix.extend_from_slice(&hash);
+        let mut out = Vec::new();
+        let _ = self.storage.scan_prefix(&prefix, &mut |key, value| {
+            // The key is the prefix and one index byte.
+            if key.len() == prefix.len() + 1 {
+                if let Ok(confirmation) = WitnessConfirmation::from_bytes(value) {
+                    out.push(confirmation);
+                }
+            }
+            true
+        });
+        out
+    }
+
+    fn pq_issuance(&self, account: &str) -> Option<PqIssuanceCertificate> {
+        let ledger = self.wallet.ledger();
+        if ledger.keeps_bodies() {
+            return crate::bundle::Bodies::pq_issuance(ledger, account);
+        }
+        ledger.pq_issued(account)?;
+        let mut key = PQ_ISSUANCE_PREFIX.to_vec();
+        key.extend_from_slice(&hex::decode(account).ok()?);
+        let record = self.storage.get(&key).ok()??;
+        PqIssuanceCertificate::from_bytes(&record).ok()
+    }
+
+    fn block(&self, hash: &str) -> Option<Block> {
+        if let Some(block) = self.wallet.ledger().find_block(hash) {
+            return Some(block.clone());
+        }
+        // Pruned from memory: read the stored history.
+        self.history()
+            .ok()?
+            .into_iter()
+            .find(|block| block.hash == hash)
+    }
+
+    fn pq_issuances(&self) -> Vec<PqIssuanceCertificate> {
+        let ledger = self.wallet.ledger();
+        if ledger.keeps_bodies() {
+            return crate::bundle::Bodies::pq_issuances(ledger);
+        }
+        let mut out = Vec::new();
+        let _ = self
+            .storage
+            .scan_prefix(PQ_ISSUANCE_PREFIX, &mut |_key, value| {
+                if let Ok(certificate) = PqIssuanceCertificate::from_bytes(value) {
+                    out.push(certificate);
+                }
+                true
+            });
+        out
     }
 }

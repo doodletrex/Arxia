@@ -1469,7 +1469,7 @@ fn watch_attach(flags: &Flags) -> Outcome<()> {
             .get_chain(&block.account)
             .cloned()
             .unwrap_or_default();
-        let frames = arxia_lattice::bundle::delta_frames(wallet.wallet().ledger(), &chain, &block);
+        let frames = wallet.delta_frames_for(&chain, &block, false);
         fs::write(flags.one("out")?, encode(&frames)?)?;
     }
     println!("signed {} {} {}", block.account, block.nonce, block.hash);
@@ -1493,7 +1493,7 @@ fn watch_bundle(flags: &Flags) -> Outcome<()> {
     }
     fs::write(
         flags.one("out")?,
-        encode(&arxia_lattice::bundle::delta_frames(ledger, &chain, block))?,
+        encode(&wallet.delta_frames_for(&chain, block, false))?,
     )?;
     Ok(())
 }

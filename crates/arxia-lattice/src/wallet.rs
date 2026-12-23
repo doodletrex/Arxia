@@ -68,6 +68,10 @@ pub struct StoredRecords<'a> {
     pub batches: &'a [BatchCertificate],
     /// Blocks a batch settled: block, batch header hash, inclusion proof.
     pub batch_settlements: &'a [(Block, [u8; 32], InclusionProof)],
+    /// The bodies (confirmations, post-quantum issuance and batch
+    /// certificates) stay on the device's storage, not in the ledger
+    /// ([`Ledger::keep_bodies`]).
+    pub bodies_on_storage: bool,
 }
 
 /// What a wallet's ledger is configured with. Both parts are optional;
@@ -192,8 +196,10 @@ impl Wallet {
             settlements,
             batches,
             batch_settlements,
+            bodies_on_storage,
         } = records;
         let mut ledger = config.ledger();
+        ledger.keep_bodies(!bodies_on_storage);
         for certificate in issuance {
             ledger.add_issuance(certificate)?;
         }
@@ -275,6 +281,34 @@ impl Wallet {
             vclock: VectorClock::new(),
             replaced: Vec::new(),
         })
+    }
+
+    /// Drop from memory the settled prefix of `account`'s chain (see
+    /// [`Ledger::prune`]); for this wallet's own account, of its own chain
+    /// too. Returns the blocks dropped from the ledger.
+    pub fn prune(&mut self, account: &str) -> usize {
+        let dropped = self.ledger.prune(account);
+        if dropped > 0 && account == self.account.id() {
+            self.sync_own_chain();
+        }
+        dropped
+    }
+
+    /// [`Wallet::prune`] every account the ledger holds.
+    pub fn prune_all(&mut self) -> usize {
+        let dropped = self.ledger.prune_all();
+        self.sync_own_chain();
+        dropped
+    }
+
+    fn sync_own_chain(&mut self) {
+        if let Some(chain) = self.ledger.get_chain(self.account.id()) {
+            if chain.len() < self.account.chain.len() {
+                let start = self.account.chain.len() - chain.len();
+                self.account.chain.drain(..start);
+                self.account.chain.shrink_to_fit();
+            }
+        }
     }
 
     /// The 32-byte signing seed. This is the account's secret: whoever
@@ -466,6 +500,20 @@ impl Wallet {
         confirmations: &[WitnessConfirmation],
     ) -> Result<(), ArxiaError> {
         self.ledger.add_settlement(block, confirmations)
+    }
+
+    /// As [`Wallet::ingest_settlement`], returning the confirmations that
+    /// count. See [`Ledger::add_settlement_kept`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Ledger::add_settlement`].
+    pub fn ingest_settlement_kept(
+        &mut self,
+        block: &Block,
+        confirmations: &[WitnessConfirmation],
+    ) -> Result<Vec<WitnessConfirmation>, ArxiaError> {
+        self.ledger.add_settlement_kept(block, confirmations)
     }
 
     /// Verify and keep a batch certificate. See [`Ledger::add_batch`].

@@ -68,7 +68,7 @@
 //! checks (referential + chain-continuity) have passed, so a
 //! rejected block never pollutes them.
 
-use crate::anchor::{BatchCertificate, InclusionProof};
+use crate::anchor::{BatchCertificate, BatchHeader, InclusionProof};
 use crate::block::{Block, BlockType};
 use crate::equivocation::EquivocationProof;
 use crate::issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
@@ -94,7 +94,7 @@ use arxia_core::{
 /// [`Ledger::send_index`] for O(1) lookup at `Receive` ingest time.
 #[derive(Debug, Clone)]
 struct SendInfo {
-    destination: String,
+    destination: [u8; 32],
     /// Amount of the `Send`, as recorded at its own ingestion. This is
     /// the source of authority for the credit of the `Receive` that
     /// later cites this block: the conservation check derives the
@@ -103,8 +103,20 @@ struct SendInfo {
     amount: u64,
     /// Account and position of the `Send`, to tell whether it lies in
     /// the frozen part of an account that equivocated.
-    account: String,
+    account: [u8; 32],
     nonce: u64,
+}
+
+/// A 32-byte key or hash from its hex form, as the ledger indexes it: half
+/// the memory of the hex `String`, without its allocation. Blocks the
+/// ledger holds are verified, so their keys and hashes are 64 hex digits;
+/// anything else maps to a value no verified block has.
+fn id32(text: &str) -> [u8; 32] {
+    let mut out = [0xffu8; 32];
+    if hex::decode_to_slice(text, &mut out).is_err() {
+        out = [0xffu8; 32];
+    }
+    out
 }
 
 /// Global ledger index of all account chains.
@@ -115,13 +127,13 @@ pub struct Ledger {
     /// Index of all accepted `Send` block hashes → destination + amount.
     /// Maintained incrementally on every accepted `Send` so a `Receive`
     /// referential check is O(1).
-    send_index: BTreeMap<String, SendInfo>,
+    send_index: BTreeMap<[u8; 32], SendInfo>,
     /// Set of `source_hash`es already credited by an accepted `Receive`
     /// somewhere in the lattice. The per-chain `AccountChain.consumed_sources`
     /// is local to each receiver ; this set is the cross-chain
     /// counterpart preventing the same `Send` from funding two
     /// different `Receive`s on different chains.
-    consumed_sends: BTreeSet<String>,
+    consumed_sends: BTreeSet<[u8; 32]>,
     /// Running sum of `initial_balance` across every accepted
     /// `Open` block. Compared against
     /// [`arxia_core::TOTAL_SUPPLY_MICRO_ARX`] before each new Open
@@ -134,7 +146,10 @@ pub struct Ledger {
     /// Verified certificates, by account.
     certificates: BTreeMap<String, IssuanceCertificate>,
     /// Verified post-quantum (SLH-DSA) certificates, by account.
-    pq_certificates: BTreeMap<String, PqIssuanceCertificate>,
+    /// Verified post-quantum issuance certificates, by account: the
+    /// certified amount, and the certificate itself unless the bodies are
+    /// kept on storage ([`Ledger::keep_bodies`]).
+    pq_certificates: BTreeMap<String, (u64, Option<PqIssuanceCertificate>)>,
     /// Accounts that signed two blocks for one position, with the
     /// proof. See [`crate::equivocation`].
     equivocations: BTreeMap<String, EquivocationProof>,
@@ -149,14 +164,68 @@ pub struct Ledger {
     /// Blocks known to be final under the roster, by hash, with the
     /// confirmations that prove it. A settled block is not subject to
     /// a freeze.
-    settlements: BTreeMap<String, Vec<WitnessConfirmation>>,
+    settlements: BTreeMap<String, Settled>,
     /// Batch certificates this ledger verified, by header hash, and
     /// whether a post-quantum roster certified each.
-    batches: BTreeMap<[u8; 32], (BatchCertificate, bool)>,
+    batches: BTreeMap<[u8; 32], HeldBatch>,
     /// Blocks known to be final because a certified batch holds them:
     /// the batch's header hash and the block's inclusion proof, by
     /// block hash. Like `settlements`, and exempt from freezes alike.
     batch_settlements: BTreeMap<String, ([u8; 32], InclusionProof)>,
+    /// Whether the bodies of settlements, post-quantum issuance
+    /// certificates and batch certificates are kept here, or only what the
+    /// rules need of them (see [`Ledger::keep_bodies`]).
+    bodies: bool,
+    /// Accounts whose chain began covered for the post-quantum cutoff (see
+    /// [`Ledger::covered`]) before older blocks of it were pruned.
+    covered_origins: BTreeSet<String>,
+}
+
+/// What [`Ledger::counts`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LedgerCounts {
+    /// Accounts with a chain held.
+    pub accounts: usize,
+    /// Blocks held in memory, over all chains.
+    pub blocks: usize,
+    /// SENDs not yet received, as far as this ledger knows.
+    pub unreceived_sends: usize,
+    /// SENDs received (each may fund one RECEIVE only).
+    pub received_sends: usize,
+    /// Settled blocks recorded.
+    pub settlements: usize,
+    /// Confirmations held in memory for them (0 with the bodies on storage).
+    pub settlement_confirmations: usize,
+    /// Batch certificates held.
+    pub batches: usize,
+    /// Blocks settled by a batch.
+    pub batch_settlements: usize,
+    /// Issuance certificates, both kinds.
+    pub issuances: usize,
+}
+
+/// Blocks an account's chain always keeps in memory when it is pruned
+/// ([`Ledger::prune`]).
+pub const PRUNE_KEEP: usize = 8;
+
+/// What the ledger keeps of a settlement.
+#[derive(Debug, Clone)]
+struct Settled {
+    /// The confirmations that count, unless the bodies are on storage.
+    confirmations: Vec<WitnessConfirmation>,
+    /// Final under a post-quantum roster with both signatures counted: a
+    /// hybrid checkpoint. Decided when the settlement is verified.
+    hybrid: bool,
+}
+
+/// What the ledger keeps of a batch certificate.
+#[derive(Debug, Clone)]
+struct HeldBatch {
+    header: BatchHeader,
+    /// Certified under a post-quantum roster.
+    pq: bool,
+    /// The certificate, unless the bodies are on storage.
+    certificate: Option<BatchCertificate>,
 }
 
 impl Ledger {
@@ -180,7 +249,130 @@ impl Ledger {
             settlements: BTreeMap::new(),
             batches: BTreeMap::new(),
             batch_settlements: BTreeMap::new(),
+            bodies: true,
+            covered_origins: BTreeSet::new(),
         }
+    }
+
+    /// Drop from memory the blocks of `account` that precede its latest
+    /// settled block (by confirmations or by a batch), keeping at least the
+    /// last [`PRUNE_KEEP`]. The settled block stands for the history before
+    /// it, as it does when a chain starts from a settled block
+    /// ([`Ledger::add_block`]). A durable wallet still holds every block on
+    /// its storage. Returns the number of blocks dropped.
+    ///
+    /// What is given up: a second block signed for a pruned position is
+    /// refused as out of sequence, not recorded as an equivocation. Those
+    /// positions are final already, so the settled block is what counts.
+    pub fn prune(&mut self, account: &str) -> usize {
+        let Some(chain) = self.chains.get(account) else {
+            return 0;
+        };
+        let Some(settled) = chain.iter().rposition(|block| self.is_settled(&block.hash)) else {
+            return 0;
+        };
+        let cut = settled.min(chain.len().saturating_sub(PRUNE_KEEP));
+        if cut == 0 {
+            return 0;
+        }
+        // Coverage for the cutoff looks at how the chain began and at its
+        // hybrid checkpoints; remember it before that part goes.
+        let began_covered = match &chain[0].block_type {
+            BlockType::Open { initial_balance } => {
+                *initial_balance == 0 || self.pq_certificates.contains_key(account)
+            }
+            _ => false,
+        };
+        let checkpoint_dropped = chain[..cut].iter().any(|block| {
+            self.settlements
+                .get(&block.hash)
+                .is_some_and(|settled| settled.hybrid)
+                || self
+                    .batch_settlements
+                    .get(&block.hash)
+                    .and_then(|(header, _)| self.batches.get(header))
+                    .is_some_and(|held| held.pq)
+        });
+        if began_covered || checkpoint_dropped {
+            self.covered_origins.insert(account.to_string());
+        }
+        let dropped: Vec<Block> = match self.chains.get_mut(account) {
+            Some(chain) => {
+                let dropped = chain.drain(..cut).collect();
+                // Give the room back: a drained Vec keeps its capacity.
+                chain.shrink_to_fit();
+                dropped
+            }
+            None => Vec::new(),
+        };
+        // Their settlements go too, except where a payment not yet received
+        // still needs it (a settled SEND is receivable from a frozen account).
+        for block in &dropped {
+            if !self.send_index.contains_key(&id32(&block.hash)) {
+                self.settlements.remove(&block.hash);
+                self.batch_settlements.remove(&block.hash);
+            }
+        }
+        cut
+    }
+
+    /// How many items of each kind this ledger holds in memory: for
+    /// operators, and for checking that memory follows the accounts rather
+    /// than the history.
+    pub fn counts(&self) -> LedgerCounts {
+        LedgerCounts {
+            accounts: self.chains.len(),
+            blocks: self.chains.values().map(Vec::len).sum(),
+            unreceived_sends: self.send_index.len(),
+            received_sends: self.consumed_sends.len(),
+            settlements: self.settlements.len(),
+            settlement_confirmations: self
+                .settlements
+                .values()
+                .map(|s| s.confirmations.len())
+                .sum(),
+            batches: self.batches.len(),
+            batch_settlements: self.batch_settlements.len(),
+            issuances: self.certificates.len() + self.pq_certificates.len(),
+        }
+    }
+
+    /// [`Ledger::prune`] every account. Returns the blocks dropped.
+    pub fn prune_all(&mut self) -> usize {
+        let accounts: Vec<String> = self.chains.keys().cloned().collect();
+        accounts.iter().map(|account| self.prune(account)).sum()
+    }
+
+    /// Keep the bodies of settlements (the confirmations), of post-quantum
+    /// issuance certificates and of batch certificates here (`true`, the
+    /// default), or only what the ledger rules need of them (`false`): that
+    /// a block is settled and whether it is a hybrid checkpoint, the
+    /// certified amount, the batch header. Every body is verified before
+    /// it is dropped.
+    ///
+    /// Under a post-quantum roster the bodies are most of a ledger's
+    /// memory: about 7.6 KB of confirmations per settled block, 15.7 KB per
+    /// post-quantum issuance certificate, 7.7 KB per batch. A durable
+    /// wallet keeps them on its storage and reads them back when a bundle
+    /// needs them ([`crate::DurableWallet`]).
+    pub fn keep_bodies(&mut self, keep: bool) {
+        self.bodies = keep;
+        if !keep {
+            for settled in self.settlements.values_mut() {
+                settled.confirmations = Vec::new();
+            }
+            for held in self.pq_certificates.values_mut() {
+                held.1 = None;
+            }
+            for held in self.batches.values_mut() {
+                held.certificate = None;
+            }
+        }
+    }
+
+    /// Whether the bodies are kept here (see [`Ledger::keep_bodies`]).
+    pub fn keeps_bodies(&self) -> bool {
+        self.bodies
     }
 
     /// Record that `block` is final: its confirmations hold more than
@@ -205,6 +397,21 @@ impl Ledger {
         block: &Block,
         confirmations: &[WitnessConfirmation],
     ) -> Result<(), ArxiaError> {
+        self.add_settlement_kept(block, confirmations).map(|_| ())
+    }
+
+    /// As [`Ledger::add_settlement`], and return the confirmations that
+    /// count, the set worth keeping (on storage, when the bodies are not
+    /// kept here).
+    ///
+    /// # Errors
+    ///
+    /// As [`Ledger::add_settlement`].
+    pub fn add_settlement_kept(
+        &mut self,
+        block: &Block,
+        confirmations: &[WitnessConfirmation],
+    ) -> Result<Vec<WitnessConfirmation>, ArxiaError> {
         let roster = self.roster.as_ref().ok_or(ArxiaError::Witness {
             fault: WitnessFault::NoRoster,
         })?;
@@ -218,8 +425,19 @@ impl Ledger {
             });
         }
         let kept = counted(block, confirmations, roster)?;
-        self.settlements.insert(block.hash.clone(), kept);
-        Ok(())
+        let hybrid = final_under_pq(block, &kept, roster);
+        self.settlements.insert(
+            block.hash.clone(),
+            Settled {
+                confirmations: if self.bodies {
+                    kept.clone()
+                } else {
+                    Vec::new()
+                },
+                hybrid,
+            },
+        );
+        Ok(kept)
     }
 
     /// Take back a settlement this ledger recorded earlier, from its own
@@ -277,7 +495,14 @@ impl Ledger {
             }
             kept.push(confirmation.clone());
         }
-        self.settlements.insert(block.hash.clone(), kept);
+        let hybrid = final_under_pq(block, &kept, roster);
+        self.settlements.insert(
+            block.hash.clone(),
+            Settled {
+                confirmations: if self.bodies { kept } else { Vec::new() },
+                hybrid,
+            },
+        );
         Ok(())
     }
 
@@ -322,9 +547,9 @@ impl Ledger {
         if tail[0].hash == block.hash {
             return Ok(Vec::new());
         }
-        let depended_on = tail
-            .iter()
-            .any(|held| self.is_settled(&held.hash) || self.consumed_sends.contains(&held.hash));
+        let depended_on = tail.iter().any(|held| {
+            self.is_settled(&held.hash) || self.consumed_sends.contains(&id32(&held.hash))
+        });
         if depended_on {
             return refuse(EquivocationFault::CannotReplace);
         }
@@ -333,11 +558,11 @@ impl Ledger {
         for held in &tail {
             match &held.block_type {
                 BlockType::Send { .. } => {
-                    self.send_index.remove(&held.hash);
+                    self.send_index.remove(&id32(&held.hash));
                 }
                 BlockType::Receive { source_hash } => {
                     // The source is free to be received again.
-                    self.consumed_sends.remove(source_hash);
+                    self.consumed_sends.remove(&id32(source_hash));
                     let source = self
                         .chains
                         .values()
@@ -356,11 +581,11 @@ impl Ledger {
                     }) = source
                     {
                         self.send_index.insert(
-                            source_hash.clone(),
+                            id32(source_hash),
                             SendInfo {
-                                destination,
+                                destination: id32(&destination),
                                 amount,
-                                account,
+                                account: id32(&account),
                                 nonce,
                             },
                         );
@@ -410,8 +635,7 @@ impl Ledger {
             certificate,
             core::iter::once(roster).chain(roster.previous()),
         )?;
-        self.batches
-            .insert(certificate.header.hash(), (certificate.clone(), pq));
+        self.hold_batch(certificate, pq);
         Ok(pq)
     }
 
@@ -432,9 +656,19 @@ impl Ledger {
                 .chain(roster.previous())
                 .chain(roster.history().iter()),
         )?;
-        self.batches
-            .insert(certificate.header.hash(), (certificate.clone(), pq));
+        self.hold_batch(certificate, pq);
         Ok(pq)
+    }
+
+    fn hold_batch(&mut self, certificate: &BatchCertificate, pq: bool) {
+        self.batches.insert(
+            certificate.header.hash(),
+            HeldBatch {
+                header: certificate.header,
+                pq,
+                certificate: self.bodies.then(|| certificate.clone()),
+            },
+        );
     }
 
     fn certify<'a>(
@@ -453,16 +687,24 @@ impl Ledger {
         })
     }
 
-    /// The batch certificate with this header hash, if this ledger holds it.
+    /// The batch certificate with this header hash, if this ledger holds
+    /// it and keeps the bodies ([`Ledger::keep_bodies`]).
     pub fn batch(&self, header_hash: &[u8; 32]) -> Option<&BatchCertificate> {
         self.batches
             .get(header_hash)
-            .map(|(certificate, _)| certificate)
+            .and_then(|held| held.certificate.as_ref())
+    }
+
+    /// The header of a certified batch this ledger holds.
+    pub fn batch_header(&self, header_hash: &[u8; 32]) -> Option<&BatchHeader> {
+        self.batches.get(header_hash).map(|held| &held.header)
     }
 
     /// Every batch certificate this ledger holds.
     pub fn batches(&self) -> impl Iterator<Item = &BatchCertificate> {
-        self.batches.values().map(|(certificate, _)| certificate)
+        self.batches
+            .values()
+            .filter_map(|held| held.certificate.as_ref())
     }
 
     /// Record that `block` is final because the certified batch with
@@ -483,9 +725,13 @@ impl Ledger {
         proof: &InclusionProof,
     ) -> Result<(), ArxiaError> {
         verify_block(block)?;
-        let (certificate, _) = self.batches.get(header).ok_or(ArxiaError::Witness {
-            fault: WitnessFault::BatchUnknown,
-        })?;
+        let held_header =
+            self.batches
+                .get(header)
+                .map(|held| held.header)
+                .ok_or(ArxiaError::Witness {
+                    fault: WitnessFault::BatchUnknown,
+                })?;
         let invalid = ArxiaError::Witness {
             fault: WitnessFault::BatchInvalid,
         };
@@ -493,7 +739,7 @@ impl Ledger {
         if hex::encode(leaf.account) != block.account
             || leaf.position != block.nonce
             || hex::encode(leaf.block_hash) != block.hash
-            || proof.root(&certificate.header.network) != certificate.header.root
+            || proof.root(&held_header.network) != held_header.root
         {
             return Err(invalid);
         }
@@ -520,8 +766,14 @@ impl Ledger {
 
     /// The confirmations that settled the block with this hash, if it
     /// is settled.
+    ///
+    /// When the bodies are kept on storage ([`Ledger::keep_bodies`]), a
+    /// settled block gives an empty slice: it is settled, and its
+    /// confirmations are read from storage.
     pub fn settlement_for(&self, block_hash: &str) -> Option<&[WitnessConfirmation]> {
-        self.settlements.get(block_hash).map(Vec::as_slice)
+        self.settlements
+            .get(block_hash)
+            .map(|settled| settled.confirmations.as_slice())
     }
 
     /// Every settlement this ledger holds: block hash and
@@ -529,7 +781,7 @@ impl Ledger {
     pub fn settlements(&self) -> impl Iterator<Item = (&str, &[WitnessConfirmation])> {
         self.settlements
             .iter()
-            .map(|(hash, confirmations)| (hash.as_str(), confirmations.as_slice()))
+            .map(|(hash, settled)| (hash.as_str(), settled.confirmations.as_slice()))
     }
 
     /// Set the witnesses this ledger recognises. Required before
@@ -733,13 +985,28 @@ impl Ledger {
     }
 
     /// Every post-quantum issuance certificate this ledger holds.
+    ///
+    /// Only those whose body is kept here ([`Ledger::keep_bodies`]).
     pub fn pq_issuances(&self) -> impl Iterator<Item = &PqIssuanceCertificate> {
-        self.pq_certificates.values()
+        self.pq_certificates
+            .values()
+            .filter_map(|held| held.1.as_ref())
     }
 
     /// The verified post-quantum certificate held for `account`, if any.
+    ///
+    /// Only if its body is kept here ([`Ledger::keep_bodies`]); see
+    /// [`Ledger::pq_issued`].
     pub fn pq_issuance_for(&self, account: &str) -> Option<&PqIssuanceCertificate> {
-        self.pq_certificates.get(account)
+        self.pq_certificates
+            .get(account)
+            .and_then(|held| held.1.as_ref())
+    }
+
+    /// The amount a verified post-quantum issuance certificate certified
+    /// for `account`, if one did.
+    pub fn pq_issued(&self, account: &str) -> Option<u64> {
+        self.pq_certificates.get(account).map(|held| held.0)
     }
 
     /// Verify a post-quantum issuance certificate against the issuer set
@@ -774,7 +1041,7 @@ impl Ledger {
         let held = self
             .pq_certificates
             .get(&account)
-            .map(PqIssuanceCertificate::amount)
+            .map(|held| held.0)
             .or_else(|| {
                 self.certificates
                     .get(&account)
@@ -790,7 +1057,9 @@ impl Ledger {
                 return Ok(());
             }
         }
-        self.pq_certificates.insert(account, certificate.clone());
+        let body = self.bodies.then(|| certificate.clone());
+        self.pq_certificates
+            .insert(account, (certificate.amount(), body));
         Ok(())
     }
 
@@ -804,6 +1073,9 @@ impl Ledger {
     /// holds nothing of the account yet.
     pub fn covered(&self, block: &Block) -> bool {
         if !self.roster.as_ref().is_some_and(WitnessRoster::cutoff) {
+            return true;
+        }
+        if self.covered_origins.contains(&block.account) {
             return true;
         }
         let chain = self.chains.get(&block.account);
@@ -820,16 +1092,16 @@ impl Ledger {
     /// checkpoint: settled, and final under a post-quantum roster of this
     /// ledger's chain with both signatures of each confirmation counted.
     pub fn hybrid_checkpoint(&self, account: &str) -> Option<&Block> {
-        let roster = self.roster.as_ref()?;
+        self.roster.as_ref()?;
         self.chains.get(account)?.iter().rev().find(|block| {
             self.settlements
                 .get(&block.hash)
-                .is_some_and(|confirmations| final_under_pq(block, confirmations, roster))
+                .is_some_and(|settled| settled.hybrid)
                 || self
                     .batch_settlements
                     .get(&block.hash)
                     .and_then(|(header, _)| self.batches.get(header))
-                    .is_some_and(|(_, pq)| *pq)
+                    .is_some_and(|held| held.pq)
         })
     }
 
@@ -921,7 +1193,7 @@ impl Ledger {
                 let certified = self
                     .pq_certificates
                     .get(&block.account)
-                    .map(PqIssuanceCertificate::amount)
+                    .map(|held| held.0)
                     .or_else(|| {
                         self.certificates
                             .get(&block.account)
@@ -955,21 +1227,21 @@ impl Ledger {
             // phantom one. Membership in `consumed_sends` is itself proof
             // the Send was real, since nothing enters that set without
             // having passed the lookup.
-            if self.consumed_sends.contains(source_hash) {
+            if self.consumed_sends.contains(&id32(source_hash)) {
                 return Err(ArxiaError::DuplicateReceive {
                     source_hash: source_hash.clone(),
                 });
             }
-            match self.send_index.get(source_hash) {
+            match self.send_index.get(&id32(source_hash)) {
                 Some(send_info) => {
-                    if send_info.destination != block.account {
+                    if send_info.destination != id32(&block.account) {
                         return Err(ArxiaError::WrongDestination);
                     }
                     // A SEND in the frozen part of an account that
                     // equivocated can no longer be received, unless
                     // the witnesses settled it.
                     if !self.is_settled(source_hash) {
-                        self.check_not_frozen(&send_info.account, send_info.nonce)?;
+                        self.check_not_frozen(&hex::encode(send_info.account), send_info.nonce)?;
                     }
                     credited_amount = send_info.amount;
                 }
@@ -1115,11 +1387,11 @@ impl Ledger {
                 amount,
             } => {
                 self.send_index.insert(
-                    block.hash.clone(),
+                    id32(&block.hash),
                     SendInfo {
-                        destination: destination.clone(),
+                        destination: id32(destination),
                         amount: *amount,
-                        account: block.account.clone(),
+                        account: id32(&block.account),
                         nonce: block.nonce,
                     },
                 );
@@ -1131,8 +1403,8 @@ impl Ledger {
                 // `send_index` entry releases the destination string and
                 // amount that would otherwise be retained for the life of
                 // the ledger.
-                self.send_index.remove(source_hash);
-                self.consumed_sends.insert(source_hash.clone());
+                self.send_index.remove(&id32(source_hash));
+                self.consumed_sends.insert(id32(source_hash));
             }
             BlockType::Open { initial_balance } => {
                 // The cap check at the top of this function already
@@ -1165,21 +1437,21 @@ impl Ledger {
                 destination,
                 amount,
             } => {
-                if !self.consumed_sends.contains(&block.hash) {
+                if !self.consumed_sends.contains(&id32(&block.hash)) {
                     self.send_index.insert(
-                        block.hash.clone(),
+                        id32(&block.hash),
                         SendInfo {
-                            destination: destination.clone(),
+                            destination: id32(destination),
                             amount: *amount,
-                            account: block.account.clone(),
+                            account: id32(&block.account),
                             nonce: block.nonce,
                         },
                     );
                 }
             }
             BlockType::Receive { source_hash } => {
-                self.send_index.remove(source_hash);
-                self.consumed_sends.insert(source_hash.clone());
+                self.send_index.remove(&id32(source_hash));
+                self.consumed_sends.insert(id32(source_hash));
             }
             BlockType::Revoke { .. } => {}
         }

@@ -162,11 +162,10 @@ fn bob_is_paid(world: &mut World) -> (Node, Payer, Vec<WitnessConfirmation>) {
 fn a_receiver_keeps_the_confirmations_of_what_it_was_paid() {
     let mut world = World::new();
     let (bob, payer, confirmations) = bob_is_paid(&mut world);
-    let kept = bob
-        .wallet()
-        .ledger()
-        .settlement_for(&payer.to_bob.hash)
-        .expect("the payment is recorded as settled");
+    assert!(bob.wallet().ledger().is_settled(&payer.to_bob.hash));
+    // The ledger records that it is settled; the confirmations are kept on
+    // the wallet's storage.
+    let kept = bob.settlement_confirmations(&payer.to_bob.hash);
     assert_eq!(kept.len(), 3);
     assert!(kept.iter().all(|c| confirmations.contains(c)));
 }
@@ -308,13 +307,8 @@ fn settlements_survive_a_restart() {
     let mut world = World::new();
     let (bob, payer, _) = bob_is_paid(&mut world);
     let mut bob = DurableWallet::open_with_config(bob.into_storage(), world.config()).unwrap();
-    assert_eq!(
-        bob.wallet()
-            .ledger()
-            .settlement_for(&payer.to_bob.hash)
-            .map(<[_]>::len),
-        Some(3)
-    );
+    assert!(bob.wallet().ledger().is_settled(&payer.to_bob.hash));
+    assert_eq!(bob.settlement_confirmations(&payer.to_bob.hash).len(), 3);
 
     // The proof arrives after the restart; Bob's funds stay usable by
     // a receiver who already holds the proof.

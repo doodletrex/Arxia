@@ -75,6 +75,36 @@ use alloc::{
 use arxia_core::{ArxiaError, BundleFault, WitnessFault};
 use arxia_storage::StorageBackend;
 
+/// Where a bundle's heavy items come from: a ledger that keeps the bodies
+/// ([`crate::Ledger::keep_bodies`]), or a durable wallet that reads them
+/// from its storage.
+pub trait Bodies {
+    /// The confirmations that settled the block with this hash; empty if
+    /// it is not settled by confirmations.
+    fn confirmations(&self, block_hash: &str) -> Vec<WitnessConfirmation>;
+    /// The post-quantum issuance certificate of `account`, if one opened it.
+    fn pq_issuance(&self, account: &str) -> Option<PqIssuanceCertificate>;
+    /// Every post-quantum issuance certificate held.
+    fn pq_issuances(&self) -> Vec<PqIssuanceCertificate>;
+    /// The block with this hash, also one no longer in memory.
+    fn block(&self, hash: &str) -> Option<Block>;
+}
+
+impl Bodies for crate::Ledger {
+    fn confirmations(&self, block_hash: &str) -> Vec<WitnessConfirmation> {
+        self.settlement_for(block_hash).unwrap_or_default().to_vec()
+    }
+    fn pq_issuance(&self, account: &str) -> Option<PqIssuanceCertificate> {
+        self.pq_issuance_for(account).cloned()
+    }
+    fn pq_issuances(&self) -> Vec<PqIssuanceCertificate> {
+        crate::Ledger::pq_issuances(self).cloned().collect()
+    }
+    fn block(&self, hash: &str) -> Option<Block> {
+        self.find_block(hash).cloned()
+    }
+}
+
 /// Largest encoded frame: tag, length, and an issuance certificate
 /// with three signatures.
 pub const MAX_FRAME_LEN: usize = 2 + 236;
@@ -350,10 +380,8 @@ impl<S: StorageBackend> DurableWallet<S> {
             .map(Frame::Issuance)
             .collect();
         frames.extend(
-            self.wallet()
-                .ledger()
-                .pq_issuances()
-                .cloned()
+            Bodies::pq_issuances(self)
+                .into_iter()
                 .map(Frame::PqIssuance),
         );
         let ledger = self.wallet().ledger();
@@ -377,13 +405,19 @@ impl<S: StorageBackend> DurableWallet<S> {
         // Confirmations of the settled blocks in that history, so that
         // a receiver who has since learned of an equivocation still
         // accepts what the witnesses decided.
-        frames.extend(
-            self.wallet()
-                .ledger()
-                .settlements()
-                .flat_map(|(_hash, confirmations)| confirmations.iter().cloned())
-                .map(Frame::Confirmation),
-        );
+        let settled: Vec<String> = self
+            .wallet()
+            .ledger()
+            .settlements()
+            .map(|(hash, _)| hash.to_string())
+            .collect();
+        for hash in settled {
+            frames.extend(
+                Bodies::confirmations(self, &hash)
+                    .into_iter()
+                    .map(Frame::Confirmation),
+            );
+        }
         // Proofs travel with every payment, so that news of an
         // equivocation spreads along the same paths as value.
         for proof in self.wallet().ledger().equivocations() {
@@ -408,14 +442,22 @@ impl<S: StorageBackend> DurableWallet<S> {
     /// itself settled. Funds that rest on something else, such as a
     /// reserve, need [`DurableWallet::payment_bundle`].
     pub fn delta_bundle(&self, payment: &Block) -> Vec<Frame> {
-        delta_frames(self.wallet().ledger(), self.chain(), payment)
+        delta_frames_with(self.wallet().ledger(), self, self.chain(), payment, false)
+    }
+
+    /// The delta bundle for `payment` on the chain `own`, which this wallet's
+    /// ledger holds but which need not be its own account's: as
+    /// [`delta_frames`], with the bodies read from this wallet's storage. A
+    /// watch-only wallet builds its cold account's bundles with it.
+    pub fn delta_frames_for(&self, own: &[Block], payment: &Block, batched: bool) -> Vec<Frame> {
+        delta_frames_with(self.wallet().ledger(), self, own, payment, batched)
     }
 
     /// As [`DurableWallet::delta_bundle`], with batch references in place
     /// of confirmations where a certified batch settled a block (see
     /// [`delta_frames_batched`]).
     pub fn delta_bundle_batched(&self, payment: &Block) -> Vec<Frame> {
-        delta_frames_batched(self.wallet().ledger(), self.chain(), payment)
+        delta_frames_with(self.wallet().ledger(), self, self.chain(), payment, true)
     }
 
     /// Take in the certificates and history blocks of a bundle, under
@@ -564,7 +606,7 @@ impl<S: StorageBackend> DurableWallet<S> {
 /// as its ledger holds the account's chain: this is how a watch-only
 /// wallet sends payments its cold signer signed ([`crate::cold`]).
 pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
-    delta_frames_with(ledger, own, payment, false)
+    delta_frames_with(ledger, ledger, own, payment, false)
 }
 
 /// As [`delta_frames`], but a settled block that a certified batch holds
@@ -574,11 +616,12 @@ pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> V
 /// does not refuses with [`WitnessFault::BatchUnknown`], and can be sent
 /// the [`delta_frames`] form instead.
 pub fn delta_frames_batched(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
-    delta_frames_with(ledger, own, payment, true)
+    delta_frames_with(ledger, ledger, own, payment, true)
 }
 
 fn delta_frames_with(
     ledger: &crate::Ledger,
+    bodies: &dyn Bodies,
     own: &[Block],
     payment: &Block,
     batched: bool,
@@ -610,30 +653,42 @@ fn delta_frames_with(
             return;
         }
         let batch = ledger.batch_settlement_for(&block.hash);
-        match (batched, batch, ledger.settlement_for(&block.hash)) {
-            (true, Some((header, proof)), _) | (false, Some((header, proof)), None) => {
+        let by_confirmations = ledger.settlement_for(&block.hash).is_some();
+        match (batched, batch, by_confirmations) {
+            (true, Some((header, proof)), _) | (false, Some((header, proof)), false) => {
                 frames.push(Frame::BatchReference {
                     header: *header,
                     proof: proof.clone(),
                 });
             }
-            (_, _, Some(confirmations)) => {
-                frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
+            (_, _, true) => {
+                frames.extend(
+                    bodies
+                        .confirmations(&block.hash)
+                        .into_iter()
+                        .map(Frame::Confirmation),
+                );
             }
             _ => {}
         }
     };
-    if start == 0 {
-        if let Some(certificate) = ledger.pq_issuance_for(&payment.account) {
-            frames.push(Frame::PqIssuance(certificate.clone()));
+    // The issuance certificate goes with a bundle that starts at the
+    // account's opening; a chain kept in memory from a settled block on
+    // (pruned) starts there instead, and needs none.
+    let from_opening = own
+        .first()
+        .is_none_or(|first| matches!(first.block_type, BlockType::Open { .. }));
+    if start == 0 && from_opening {
+        if let Some(certificate) = bodies.pq_issuance(&payment.account) {
+            frames.push(Frame::PqIssuance(certificate));
         } else if let Some(certificate) = ledger.issuance_for(&payment.account) {
             frames.push(Frame::Issuance(certificate.clone()));
         }
     }
     for (offset, block) in own[start..end].iter().enumerate() {
         if let BlockType::Receive { source_hash } = &block.block_type {
-            if let Some(source) = ledger.find_block(source_hash) {
-                push_with_settlement(&mut frames, source, true);
+            if let Some(source) = bodies.block(source_hash) {
+                push_with_settlement(&mut frames, &source, true);
             }
         }
         push_with_settlement(&mut frames, block, offset == 0 || batch_start.is_none());

@@ -154,11 +154,8 @@ fn hybrid_confirmations_are_signed_kept_and_counted_on_flash() {
     let bob = reopen(&bob_flash, &world.config);
     assert_eq!(alice.balance(), 70 * ARX);
     assert_eq!(bob.balance(), 30 * ARX);
-    let kept = alice
-        .wallet()
-        .ledger()
-        .settlement_for(&payment.hash)
-        .unwrap();
+    assert!(alice.wallet().ledger().is_settled(&payment.hash));
+    let kept = alice.settlement_confirmations(&payment.hash);
     assert_eq!(kept.len(), 3);
     assert!(kept
         .iter()
@@ -197,8 +194,11 @@ fn a_batch_certificate_and_its_settlement_survive_a_power_cycle() {
 
     drop(alice);
     let alice = reopen(&alice_flash, &world.config);
+    assert_eq!(
+        alice.batch_certificate(&header.hash()),
+        Some(certificate.clone())
+    );
     let ledger = alice.wallet().ledger();
-    assert_eq!(ledger.batch(&header.hash()), Some(&certificate));
     assert!(ledger.batch_settlement_for(&payment.hash).is_some());
     // The next bundle cites the batch instead of the confirmations.
     let next = {
@@ -233,14 +233,16 @@ fn a_power_cut_while_hybrid_confirmations_are_kept_leaves_all_or_nothing() {
         drop(bob);
         flash.heal();
         let bob = reopen(&flash, &world.config);
-        let settled = bob.wallet().ledger().settlement_for(&payment.hash);
+        // The ledger records that the payment is settled; the
+        // confirmations themselves are read back from flash.
+        let settled = bob
+            .wallet()
+            .ledger()
+            .is_settled(&payment.hash)
+            .then(|| bob.settlement_confirmations(&payment.hash));
         if bob.balance() == 25 * ARX {
             outcomes[1] += 1;
-            assert_eq!(
-                settled.map(<[WitnessConfirmation]>::len),
-                Some(3),
-                "cut {cut}"
-            );
+            assert_eq!(settled.as_ref().map(Vec::len), Some(3), "cut {cut}");
         } else {
             outcomes[0] += 1;
             assert_eq!(bob.balance(), 0, "cut {cut}");

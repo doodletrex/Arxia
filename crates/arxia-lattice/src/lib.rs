@@ -30,7 +30,7 @@ pub use chain::{AccountChain, VectorClock};
 pub use durable::DurableWallet;
 pub use equivocation::EquivocationProof;
 pub use issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
-pub use ledger::Ledger;
+pub use ledger::{Ledger, LedgerCounts};
 pub use reserve::ReserveCertificate;
 pub use roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};
 pub use serialization::{from_compact_bytes, to_compact_bytes};
