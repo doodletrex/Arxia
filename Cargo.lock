@@ -275,6 +275,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arxia-rns-link"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+]
+
+[[package]]
 name = "arxia-storage"
 version = "0.1.0"
 dependencies = [

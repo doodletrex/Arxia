@@ -288,6 +288,27 @@ impl WitnessConfirmation {
         message
     }
 
+    /// As [`WitnessConfirmation::sign_hybrid`], with an ML-DSA key already
+    /// expanded ([`arxia_crypto::ml_dsa::Signer`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`WitnessConfirmation::sign`].
+    pub fn sign_hybrid_with(
+        key: &SigningKey,
+        signer: &arxia_crypto::ml_dsa::Signer,
+        block: &Block,
+    ) -> Result<Self, ArxiaError> {
+        let mut confirmation = Self::sign(key, block)?;
+        let message = confirmation.pq_message();
+        confirmation.pq_signature = Some(
+            signer
+                .sign(WITNESS_CONFIRMATION_PQ_CONTEXT, &message)
+                .map_err(|_| fault(WitnessFault::Undecodable))?,
+        );
+        Ok(confirmation)
+    }
+
     /// This confirmation without its ML-DSA half.
     pub fn without_pq(mut self) -> Self {
         self.pq_signature = None;
@@ -561,6 +582,7 @@ pub struct Witness<S: StorageBackend> {
     wallet: DurableWallet<S>,
     key: SigningKey,
     pq_seed: [u8; arxia_crypto::ml_dsa::SEED_LEN],
+    pq_signer: Option<arxia_crypto::ml_dsa::Signer>,
 }
 
 /// Key-derivation context of a witness's ML-DSA-44 key, derived from its
@@ -586,7 +608,21 @@ impl<S: StorageBackend> Witness<S> {
             wallet,
             key,
             pq_seed,
+            pq_signer: None,
         }
+    }
+
+    /// This witness, signing its ML-DSA halves with `signer`, kept expanded
+    /// instead of expanding the key for every confirmation.
+    ///
+    /// `signer` must be made from this witness's own ML-DSA seed
+    /// (`Signer::new(&pq_seed(&seed))`). It is not checked here: checking
+    /// would expand the key a second time, which is what a device with a
+    /// small heap makes the signer early to avoid. A signer for another key
+    /// makes ML-DSA halves that no roster counts.
+    pub fn with_pq_signer(mut self, signer: arxia_crypto::ml_dsa::Signer) -> Self {
+        self.pq_signer = Some(signer);
+        self
     }
 
     /// The witness's ML-DSA-44 public key, to be named in a version 2
@@ -598,6 +634,17 @@ impl<S: StorageBackend> Witness<S> {
     /// Public key of the witness.
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
+    }
+
+    /// The witness's wallet, whose ledger is the witness's.
+    pub fn wallet(&self) -> &DurableWallet<S> {
+        &self.wallet
+    }
+
+    /// The witness's wallet, to take in what its ledger learns (sync,
+    /// proofs, batches) outside a confirmation.
+    pub fn wallet_mut(&mut self) -> &mut DurableWallet<S> {
+        &mut self.wallet
     }
 
     /// Give the wallet back, for example to restart the witness.
@@ -668,7 +715,10 @@ impl<S: StorageBackend> Witness<S> {
         let hybrid = ledger.witness_roster().is_some_and(|r| r.pq().is_some());
         self.wallet.ingest(block)?;
         if hybrid {
-            WitnessConfirmation::sign_hybrid(&self.key, &self.pq_seed, block)
+            match &self.pq_signer {
+                Some(signer) => WitnessConfirmation::sign_hybrid_with(&self.key, signer, block),
+                None => WitnessConfirmation::sign_hybrid(&self.key, &self.pq_seed, block),
+            }
         } else {
             WitnessConfirmation::sign(&self.key, block)
         }

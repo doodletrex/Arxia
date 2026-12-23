@@ -88,6 +88,9 @@
 
 extern crate alloc;
 
+pub mod chunked;
+pub use chunked::ChunkedStorage;
+
 #[cfg(feature = "conformance")]
 pub mod conformance;
 

@@ -224,3 +224,22 @@ mod memory_storage {
         }
     }
 }
+
+// --------------------------------------- ChunkedStorage conformance
+
+/// The chunking wrapper is held to the same contract, over a store
+/// whose values are small enough that most test values are chunked.
+mod chunked_storage {
+    use arxia_storage::{conformance, ChunkedStorage, MemoryStorage};
+
+    #[test]
+    fn every_registered_check_passes() {
+        let checks = conformance::all_checks::<ChunkedStorage<MemoryStorage>>();
+        assert_eq!(checks.len(), 18);
+        for (name, check) in checks {
+            let mut fresh = ChunkedStorage::new(MemoryStorage::new(), 8);
+            check(&mut fresh);
+            let _ = name;
+        }
+    }
+}

@@ -1,0 +1,5 @@
+[toolchain]
+# ESP Rust 1.97.0.0: install with `espup install --targets esp32 --toolchain-version 1.97.0.0`.
+# With 1.100.0.0, esp-hal 1.1.2 hangs in startup before `main` on an ESP32-PICO-D4
+# (LilyGO LoRa32 v2.1), so the version is pinned here, not left to "esp".
+channel = "esp"

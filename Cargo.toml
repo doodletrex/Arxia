@@ -2,7 +2,7 @@
 resolver = "2"
 # The bench firmware builds with the Xtensa fork toolchain, not the
 # workspace's pinned 1.90.0; it is its own project with its own lockfile.
-exclude = ["targets/esp32-bench", "targets/esp32-node"]
+exclude = ["targets/esp32-bench", "targets/esp32-node", "targets/esp32-witness"]
 members = [
     "crates/arxia-core",
     "crates/arxia-crypto",
@@ -10,6 +10,7 @@ members = [
     "crates/arxia-consensus",
     "crates/arxia-crdt",
     "crates/arxia-transport",
+    "crates/arxia-rns-link",
     "crates/arxia-radio",
     "crates/arxia-device",
     "crates/arxia-gossip",

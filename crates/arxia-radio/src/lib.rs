@@ -68,6 +68,8 @@ mod reg {
     pub const RX_NB_BYTES: u8 = 0x13;
     pub const PKT_SNR_VALUE: u8 = 0x19;
     pub const PKT_RSSI_VALUE: u8 = 0x1a;
+    pub const RSSI_VALUE: u8 = 0x1b;
+    pub const MODEM_STAT: u8 = 0x18;
     pub const MODEM_CONFIG_1: u8 = 0x1d;
     pub const MODEM_CONFIG_2: u8 = 0x1e;
     pub const PREAMBLE_MSB: u8 = 0x20;
@@ -424,6 +426,27 @@ where
             rssi_dbm,
             snr_quarter_db,
         }))
+    }
+
+    /// Current signal strength on the channel, in dBm, while receiving.
+    /// For listen-before-talk: a value well above the noise floor means
+    /// another radio is transmitting.
+    ///
+    /// # Errors
+    ///
+    /// Bus errors.
+    pub fn channel_rssi(&mut self) -> Result<i16, RadioError<SPI::Error, RST::Error>> {
+        Ok(i16::from(self.read(reg::RSSI_VALUE)?) - 157)
+    }
+
+    /// Whether the modem is receiving a packet now (signal detected or
+    /// header seen), from the modem status register.
+    ///
+    /// # Errors
+    ///
+    /// Bus errors.
+    pub fn receiving(&mut self) -> Result<bool, RadioError<SPI::Error, RST::Error>> {
+        Ok(self.read(reg::MODEM_STAT)? & 0x0b != 0)
     }
 
     /// Put the radio in sleep, its lowest power state. The settings
