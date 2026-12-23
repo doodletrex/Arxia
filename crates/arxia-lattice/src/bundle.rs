@@ -19,6 +19,7 @@
 //! | 6 | block of an equivocation proof; the two blocks of a pair follow each other |
 //! | 7 | chunk of the ML-DSA half of the hybrid confirmation just before it |
 //! | 8 | chunk of a post-quantum issuance certificate ([`PqIssuanceCertificate::to_bytes`]) |
+//! | 9 | chunk of a batch reference: the header hash of a certified batch, then the inclusion proof of the block just before it ([`crate::anchor`]) |
 //!
 //! # Post-quantum items in chunks
 //!
@@ -34,6 +35,11 @@
 //!   ML-DSA signature, and the key and hash must be the confirmation's:
 //!   2,484 bytes in 11 frames.
 //! - A run of tag 8 is one post-quantum issuance certificate.
+//! - A run of tag 9 is one batch reference: in place of a settled
+//!   block's confirmations (about 7.9 KB under a post-quantum roster),
+//!   the batch that holds it and the path from its leaf to the root
+//!   (a few hundred bytes). The receiver must hold the batch
+//!   certificate; one certificate serves every account in the batch.
 //!
 //! A reserve certificate takes three frames of tag 5; its
 //! confirmations travel as frames of tag 4 like any other. An
@@ -50,6 +56,7 @@
 //! ingested: certificates against the issuance policy, blocks under
 //! the ledger rules, confirmations against the witness roster.
 
+use crate::anchor::InclusionProof;
 use crate::block::{Block, BlockType};
 use crate::durable::DurableWallet;
 use crate::equivocation::EquivocationProof;
@@ -65,7 +72,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use arxia_core::{ArxiaError, BundleFault};
+use arxia_core::{ArxiaError, BundleFault, WitnessFault};
 use arxia_storage::StorageBackend;
 
 /// Largest encoded frame: tag, length, and an issuance certificate
@@ -83,6 +90,7 @@ const TAG_RESERVE_BLOCK: u8 = 5;
 const TAG_EQUIVOCATION_BLOCK: u8 = 6;
 const TAG_PQ_SIGNATURE_CHUNK: u8 = 7;
 const TAG_PQ_ISSUANCE_CHUNK: u8 = 8;
+const TAG_BATCH_REFERENCE_CHUNK: u8 = 9;
 
 /// Largest piece of a post-quantum item in one chunk frame: a frame,
 /// less its tag, length and sequence number.
@@ -150,6 +158,15 @@ pub enum Frame {
     ReserveBlock(Block),
     /// One of the two blocks of an equivocation proof.
     EquivocationBlock(Block),
+    /// The certified batch that holds a block, and the block's inclusion
+    /// proof (a run of chunk frames): it stands for that block's
+    /// confirmations.
+    BatchReference {
+        /// Header hash of the batch.
+        header: [u8; 32],
+        /// Path from the block's leaf to the batch root.
+        proof: InclusionProof,
+    },
 }
 
 impl Frame {
@@ -168,6 +185,11 @@ impl Frame {
             Self::PqIssuance(certificate) => {
                 return chunks(TAG_PQ_ISSUANCE_CHUNK, &certificate.to_bytes());
             }
+            Self::BatchReference { header, proof } => {
+                let mut data = header.to_vec();
+                data.extend_from_slice(&proof.to_bytes());
+                return chunks(TAG_BATCH_REFERENCE_CHUNK, &data);
+            }
             Self::Confirmation(confirmation) => {
                 if let Some(signature) = confirmation.pq_signature() {
                     let mut out =
@@ -183,7 +205,9 @@ impl Frame {
             _ => {}
         }
         let (tag, payload) = match self {
-            Self::PqIssuance(_) => return Err(fault(BundleFault::TooLong)),
+            Self::PqIssuance(_) | Self::BatchReference { .. } => {
+                return Err(fault(BundleFault::TooLong))
+            }
             Self::Issuance(certificate) => (TAG_ISSUANCE, certificate.to_bytes()),
             Self::Block(block) => (TAG_BLOCK, to_compact_bytes(block)?),
             Self::Payment(block) => (TAG_PAYMENT, to_compact_bytes(block)?),
@@ -223,6 +247,18 @@ impl Frame {
                 read_chunks(TAG_PQ_ISSUANCE_CHUNK, bytes)?.ok_or(fault(BundleFault::Payload))?;
             let certificate = PqIssuanceCertificate::from_bytes(&data).map_err(bad_payload)?;
             return Ok((Self::PqIssuance(certificate), taken));
+        }
+        if *tag == TAG_BATCH_REFERENCE_CHUNK {
+            let (data, taken) = read_chunks(TAG_BATCH_REFERENCE_CHUNK, bytes)?
+                .ok_or(fault(BundleFault::Payload))?;
+            if data.len() < 32 {
+                return Err(fault(BundleFault::Payload));
+            }
+            let mut header = [0u8; 32];
+            header.copy_from_slice(&data[..32]);
+            let proof =
+                InclusionProof::from_bytes(&data[32..]).map_err(|_| fault(BundleFault::Payload))?;
+            return Ok((Self::BatchReference { header, proof }, taken));
         }
         if *tag == TAG_PQ_SIGNATURE_CHUNK {
             // A run of ML-DSA chunks with no confirmation before it.
@@ -375,6 +411,13 @@ impl<S: StorageBackend> DurableWallet<S> {
         delta_frames(self.wallet().ledger(), self.chain(), payment)
     }
 
+    /// As [`DurableWallet::delta_bundle`], with batch references in place
+    /// of confirmations where a certified batch settled a block (see
+    /// [`delta_frames_batched`]).
+    pub fn delta_bundle_batched(&self, payment: &Block) -> Vec<Frame> {
+        delta_frames_batched(self.wallet().ledger(), self.chain(), payment)
+    }
+
     /// Take in the certificates and history blocks of a bundle, under
     /// the usual rules, and return its payment block and its
     /// confirmations without acting on them. The caller decides how
@@ -471,10 +514,32 @@ impl<S: StorageBackend> DurableWallet<S> {
                             Err(error) => return Err(error),
                         }
                     }
+                    // Or a certified batch holds it. A device that holds
+                    // the block already needs no proof that it is final;
+                    // one that holds neither the block nor the batch is
+                    // told so, and can ask for the confirmations instead.
+                    if has_roster {
+                        for (header, proof) in frames.iter().filter_map(|frame| match frame {
+                            Frame::BatchReference { header, proof }
+                                if hex::encode(proof.leaf.block_hash) == block.hash =>
+                            {
+                                Some((header, proof))
+                            }
+                            _ => None,
+                        }) {
+                            match self.ingest_batch_settlement(block, header, proof) {
+                                Ok(()) => {}
+                                Err(ArxiaError::Witness {
+                                    fault: WitnessFault::BatchUnknown,
+                                }) if self.wallet().ledger().find_block(&block.hash).is_some() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
                     self.ingest(block)?;
                 }
                 Frame::Payment(block) => payments.push(block.clone()),
-                Frame::Confirmation(_) => {}
+                Frame::Confirmation(_) | Frame::BatchReference { .. } => {}
             }
         }
         for pair in equivocation_blocks.chunks_exact(2) {
@@ -499,21 +564,63 @@ impl<S: StorageBackend> DurableWallet<S> {
 /// as its ledger holds the account's chain: this is how a watch-only
 /// wallet sends payments its cold signer signed ([`crate::cold`]).
 pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
-    let settled = |block: &Block| ledger.settlement_for(&block.hash);
+    delta_frames_with(ledger, own, payment, false)
+}
+
+/// As [`delta_frames`], but a settled block that a certified batch holds
+/// is followed by a [`Frame::BatchReference`] instead of its
+/// confirmations, when this ledger holds the batch settlement. The
+/// receiver must hold that batch certificate (or the block); one that
+/// does not refuses with [`WitnessFault::BatchUnknown`], and can be sent
+/// the [`delta_frames`] form instead.
+pub fn delta_frames_batched(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> Vec<Frame> {
+    delta_frames_with(ledger, own, payment, true)
+}
+
+fn delta_frames_with(
+    ledger: &crate::Ledger,
+    own: &[Block],
+    payment: &Block,
+    batched: bool,
+) -> Vec<Frame> {
     let end = own
         .iter()
         .position(|block| block.hash == payment.hash)
         .unwrap_or(own.len());
-    let start = own[..end]
-        .iter()
-        .rposition(|block| settled(block).is_some())
+    let last = |found: &dyn Fn(&Block) -> bool| own[..end].iter().rposition(found);
+    // Batched, the bundle starts at the account's latest block a batch
+    // settled, and the blocks after it travel without their
+    // confirmations: a few hundred bytes each instead of about 7.9 KB.
+    // That is safe because the payment counts only once it is final,
+    // that is once a witness quorum accepted it on top of those very
+    // blocks; a conflicting block there would have been refused.
+    let batch_start = if batched {
+        last(&|block| ledger.batch_settlement_for(&block.hash).is_some())
+    } else {
+        None
+    };
+    let start = batch_start
+        .or_else(|| last(&|block| ledger.is_settled(&block.hash)))
         .unwrap_or(0);
 
     let mut frames = Vec::new();
-    let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block| {
+    let push_with_settlement = |frames: &mut Vec<Frame>, block: &Block, proof_wanted: bool| {
         frames.push(Frame::Block(block.clone()));
-        if let Some(confirmations) = settled(block) {
-            frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
+        if !proof_wanted {
+            return;
+        }
+        let batch = ledger.batch_settlement_for(&block.hash);
+        match (batched, batch, ledger.settlement_for(&block.hash)) {
+            (true, Some((header, proof)), _) | (false, Some((header, proof)), None) => {
+                frames.push(Frame::BatchReference {
+                    header: *header,
+                    proof: proof.clone(),
+                });
+            }
+            (_, _, Some(confirmations)) => {
+                frames.extend(confirmations.iter().cloned().map(Frame::Confirmation));
+            }
+            _ => {}
         }
     };
     if start == 0 {
@@ -523,13 +630,13 @@ pub fn delta_frames(ledger: &crate::Ledger, own: &[Block], payment: &Block) -> V
             frames.push(Frame::Issuance(certificate.clone()));
         }
     }
-    for block in &own[start..end] {
+    for (offset, block) in own[start..end].iter().enumerate() {
         if let BlockType::Receive { source_hash } = &block.block_type {
             if let Some(source) = ledger.find_block(source_hash) {
-                push_with_settlement(&mut frames, source);
+                push_with_settlement(&mut frames, source, true);
             }
         }
-        push_with_settlement(&mut frames, block);
+        push_with_settlement(&mut frames, block, offset == 0 || batch_start.is_none());
     }
     for proof in ledger.equivocations() {
         let (first, second) = proof.blocks();

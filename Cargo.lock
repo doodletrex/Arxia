@@ -174,7 +174,6 @@ dependencies = [
  "arxia-lattice",
  "arxia-storage",
  "arxia-transport",
- "blake3",
  "ed25519-dalek",
  "hex",
  "serde",

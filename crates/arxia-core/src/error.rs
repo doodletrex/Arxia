@@ -615,6 +615,16 @@ pub enum WitnessFault {
         /// Epoch of the expired roster.
         epoch: u32,
     },
+    /// A bundle cites a batch certificate this device does not hold, for
+    /// a block it does not hold either: it cannot tell that the block is
+    /// final. The sender can send the block's confirmations instead.
+    #[error("the bundle cites a batch this device does not hold")]
+    BatchUnknown,
+    /// A batch certificate or a batch reference does not verify: too
+    /// little roster weight signed, or the proof does not lead from the
+    /// block to the batch root.
+    #[error("the batch certificate or reference does not verify")]
+    BatchInvalid,
 }
 
 /// The specific fault behind an [`ArxiaError::Issuance`].

@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod anchor;
 pub mod block;
 pub mod bundle;
 pub mod chain;
@@ -34,4 +35,4 @@ pub use reserve::ReserveCertificate;
 pub use roster::{RosterBody, RosterCertificate, RosterChain, RosterWitness};
 pub use serialization::{from_compact_bytes, to_compact_bytes};
 pub use validation::{verify_block, verify_chain_integrity};
-pub use wallet::{Wallet, WalletConfig};
+pub use wallet::{StoredRecords, Wallet, WalletConfig};

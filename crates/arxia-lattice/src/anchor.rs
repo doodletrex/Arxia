@@ -30,9 +30,11 @@
 //! end of a level moves up unchanged; it is not paired with a copy of
 //! itself.
 
-use std::fmt;
+use core::fmt;
 
-use arxia_lattice::witness::{PqRules, WitnessRoster};
+use crate::witness::{PqRules, WitnessRoster};
+#[allow(unused_imports)]
+use alloc::{vec, vec::Vec};
 use ed25519_dalek::SigningKey;
 
 /// Key-derivation context of a leaf hash.
@@ -105,6 +107,7 @@ impl fmt::Display for AnchorError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for AnchorError {}
 
 /// Finality tiers above a single payment's confirmations.
@@ -712,8 +715,8 @@ pub fn tier(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arxia_lattice::witness::PqRules;
-    use std::collections::BTreeMap;
+    use crate::witness::PqRules;
+    use alloc::collections::BTreeMap;
 
     const NET: [u8; 32] = [7u8; 32];
 

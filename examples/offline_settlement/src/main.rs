@@ -118,7 +118,17 @@
 //! offline_settlement batch-certify --network NET --header HEADER --signature FILE... --out CERTIFICATE
 //! offline_settlement batch-proof   --network NET --certificate CERTIFICATE --leaves LEAVES --account KEY --out PROOF
 //! offline_settlement batch-verify  --network NET --certificate CERTIFICATE --proof PROOF [--anchored yes] [--data DIR]
+//! offline_settlement batch-ingest  --data DIR --network NET --certificate CERTIFICATE [--leaves LEAVES] [--proof PROOF]...
+//! offline_settlement pay ... --bundle delta-batch [--out-full BUNDLE]
 //! ```
+//!
+//! A device that holds a batch certificate (`batch-ingest`) takes it as
+//! proof that the blocks the batch holds are final, as their
+//! confirmations would be: with `--leaves`, for every leaf whose block it
+//! holds (a witness); with `--proof`, for its own block (a wallet). A
+//! `delta-batch` bundle then cites the batch instead of carrying the
+//! confirmations. Under a post-quantum epoch such a block is also a
+//! hybrid checkpoint.
 //!
 //! Amounts are in micro-ARX.
 //!
@@ -517,12 +527,21 @@ fn pay(flags: &Flags) -> Outcome<()> {
     // `full` carries the whole history; `delta` starts at this device's
     // last settled block (see `settle`), so its size follows recent
     // activity rather than the age of the account.
+    // `delta-batch` is `delta` with batch references in place of the
+    // confirmations of blocks a certified batch settled (see
+    // `batch-ingest`): a few hundred bytes instead of about 7.9 KB under a
+    // post-quantum roster, for a receiver that holds the batch.
+    // `--out-full` also writes the `delta` form, for one that does not.
     let bundle = match flags.optional("bundle")? {
         None | Some("full") => wallet.payment_bundle(&payment)?,
         Some("delta") => wallet.delta_bundle(&payment),
+        Some("delta-batch") => wallet.delta_bundle_batched(&payment),
         Some(other) => return Err(format!("unknown bundle kind '{other}'").into()),
     };
     fs::write(flags.one("out")?, encode(&bundle)?)?;
+    if let Some(path) = flags.optional("out-full")? {
+        fs::write(path, encode(&wallet.delta_bundle(&payment))?)?;
+    }
     println!("{}", wallet.balance());
     Ok(())
 }
@@ -1523,7 +1542,7 @@ fn watch_show(flags: &Flags) -> Outcome<()> {
                 if *destination == account_hex && !received.contains(&b.hash) {
                     incoming.push(serde_json::json!({
                         "hash": b.hash, "amount": amount, "from": from,
-                        "settled": ledger.settlement_for(&b.hash).is_some(),
+                        "settled": ledger.is_settled(&b.hash),
                     }));
                 }
             }
@@ -1532,7 +1551,7 @@ fn watch_show(flags: &Flags) -> Outcome<()> {
     let settled = chain
         .iter()
         .rev()
-        .find(|b| ledger.settlement_for(&b.hash).is_some())
+        .find(|b| ledger.is_settled(&b.hash))
         .map(|b| b.nonce);
     println!(
         "{}",
@@ -1589,6 +1608,7 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "batch-certify" => batch_certify(&flags),
         "batch-proof" => batch_proof(&flags),
         "batch-verify" => batch_verify(&flags),
+        "batch-ingest" => batch_ingest(&flags),
         other => Err(format!("unknown command '{other}'").into()),
     }
 }
@@ -1852,6 +1872,55 @@ fn batch_verify(flags: &Flags) -> Outcome<()> {
             "epoch": certificate.header.epoch,
             "signed": certified.signed,
             "total": certified.total,
+        })
+    );
+    Ok(())
+}
+
+/// Keep a batch certificate, checked under the roster, and record the
+/// blocks it settles that this device holds: every leaf of `--leaves`,
+/// and the leaf of each `--proof`. Prints JSON.
+fn batch_ingest(flags: &Flags) -> Outcome<()> {
+    let (mut wallet, network) = device(flags)?;
+    let certificate = anchor::BatchCertificate::from_bytes(&fs::read(flags.one("certificate")?)?)?;
+    let header_hash = certificate.header.hash();
+    let (network_id, _roster) = epoch_roster(&network, certificate.header.epoch)?;
+    if certificate.header.network != network_id {
+        return Err(anchor::AnchorError::WrongNetwork.into());
+    }
+    let pq = wallet.ingest_batch(&certificate)?;
+    let mut proofs = Vec::new();
+    if let Some(path) = flags.optional("leaves")? {
+        let leaves = read_leaves(path)?;
+        certificate.header.check(&leaves)?;
+        for leaf in &leaves {
+            proofs.push(anchor::InclusionProof::build(
+                &network_id,
+                &leaves,
+                &leaf.account,
+            )?);
+        }
+    }
+    for path in flags.all("proof") {
+        proofs.push(anchor::InclusionProof::from_bytes(&fs::read(path)?)?);
+    }
+    let mut settled = 0;
+    for proof in &proofs {
+        let hash = hex::encode(proof.leaf.block_hash);
+        let Some(block) = wallet.wallet().ledger().find_block(&hash).cloned() else {
+            continue;
+        };
+        wallet.ingest_batch_settlement(&block, &header_hash, proof)?;
+        settled += 1;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "header": hex::encode(header_hash),
+            "sequence": certificate.header.sequence,
+            "pq": pq,
+            "settled": settled,
+            "leaves": proofs.len(),
         })
     );
     Ok(())

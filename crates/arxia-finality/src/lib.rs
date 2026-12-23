@@ -71,7 +71,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod anchor;
+/// Batches and the Batch and Anchored tiers; defined in `arxia_lattice`, whose ledger
+/// accepts a batch certificate as proof that a block is final.
+pub use arxia_lattice::anchor;
 pub mod witness;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

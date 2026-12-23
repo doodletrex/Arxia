@@ -2134,4 +2134,272 @@ fn witnesses_certify_a_batch_of_heads_they_hold_and_a_proof_gives_its_tier() {
     let output = sign(0, "b2");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("different block"));
+
+    // Phase 9: the certified batch stands for the block's confirmations.
+    // Alice settles her payment, so a delta bundle starts at it, then
+    // holds the batch settlement of it; W1-W3 hold the batch with its
+    // leaves. Her next payment cites the batch instead of carrying the
+    // three hybrid confirmations.
+    let confirmations: Vec<String> = (0..3).map(|i| path(&format!("c{i}"))).collect();
+    let mut settle = vec![
+        "settle".to_string(),
+        "--data".into(),
+        path("alice"),
+        "--network".into(),
+        network.clone(),
+        "--in".into(),
+        bundle.clone(),
+    ];
+    for c in &confirmations {
+        settle.extend(["--confirmation".into(), c.clone()]);
+    }
+    let settle: Vec<&str> = settle.iter().map(String::as_str).collect();
+    ok_at(now, &settle);
+    let ingest = |data: &str, extra: &[&str]| -> Output {
+        let cert = path("b1.cert");
+        let mut args = vec![
+            "batch-ingest",
+            "--data",
+            data,
+            "--network",
+            &network,
+            "--certificate",
+            &cert,
+        ];
+        args.extend_from_slice(extra);
+        run_at(now, &args)
+    };
+    for w in witnesses.iter().take(3) {
+        let output = ingest(w, &["--leaves", &path("b1.leaves")]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(shown["pq"], true);
+        assert_eq!(shown["settled"], 1);
+    }
+    let output = ingest(&path("alice"), &["--proof", &path("alice.proof")]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let batched = path("pay2.batched");
+    let full = path("pay2.full");
+    ok_at(
+        now,
+        &[
+            "pay",
+            "--data",
+            &path("alice"),
+            "--network",
+            &network,
+            "--to",
+            &bob,
+            "--amount",
+            &(5 * ARX).to_string(),
+            "--out",
+            &batched,
+            "--bundle",
+            "delta-batch",
+            "--out-full",
+            &full,
+        ],
+    );
+    let (batched_len, full_len) = (
+        std::fs::metadata(&batched).unwrap().len(),
+        std::fs::metadata(&full).unwrap().len(),
+    );
+    assert!(full_len > 7_500, "full delta bundle {full_len} B");
+    assert!(batched_len < 1_000, "batched bundle {batched_len} B");
+
+    let confirm = |i: usize, input: &str, out: &str| -> Output {
+        run_at(
+            now,
+            &[
+                "witness",
+                "--data",
+                &witnesses[i],
+                "--network",
+                &network,
+                "--in",
+                input,
+                "--out",
+                out,
+            ],
+        )
+    };
+    for i in 0..3 {
+        let output = confirm(i, &batched, &path(&format!("d{i}")));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // W4 holds neither the batch nor the block: it says so, and takes
+    // the confirmations form instead.
+    let output = confirm(3, &batched, &path("d3"));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not hold"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(confirm(3, &full, &path("d3")).status.success());
+
+    // Bob receives: without the batch he cannot tell Alice's block is
+    // final; once he holds the certificate (its own process, so from
+    // storage) the batched bundle is enough.
+    let receive = || -> Output {
+        let mut args: Vec<String> = [
+            "receive",
+            "--data",
+            &path("bob"),
+            "--network",
+            &network,
+            "--in",
+            &batched,
+        ]
+        .map(String::from)
+        .to_vec();
+        for i in 0..3 {
+            args.extend(["--confirmation".into(), path(&format!("d{i}"))]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_at(now, &args)
+    };
+    let output = receive();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not hold"));
+    assert!(ingest(&path("bob"), &[]).status.success());
+    let output = receive();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let balance = ok_at(
+        now,
+        &["balance", "--data", &path("bob"), "--network", &network],
+    );
+    assert_eq!(balance, (5 * ARX).to_string());
+
+    // A reference whose proof was altered is refused, not ignored.
+    // The bundle is the settled block's frame (tag 2), the reference's
+    // chunk frames (tag 9: tag, length, sequence, then the header hash
+    // and the proof, whose leaf is account, position, block hash), the
+    // payment. A changed position still names the block, and must fail.
+    // (A reference naming a block the bundle does not carry is ignored.)
+    let mut bytes = std::fs::read(&batched).unwrap();
+    assert_eq!(bytes[0], 2);
+    let at = 2 + usize::from(bytes[1]);
+    assert_eq!(bytes[at], 9);
+    bytes[at + 3 + 32 + 32 + 7] ^= 1;
+    std::fs::write(path("pay2.forged"), &bytes).unwrap();
+    let output = run_at(
+        now,
+        &[
+            "witness",
+            "--data",
+            &witnesses[0],
+            "--network",
+            &network,
+            "--in",
+            &path("pay2.forged"),
+            "--out",
+            &path("x"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not verify"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!(
+        "delta bundle: {full_len} B with confirmations, {batched_len} B with a batch reference"
+    );
+
+    // The payment after that one: Alice settles it with its (hybrid)
+    // confirmations, so a plain delta bundle starts there again and
+    // carries them. Batched, it still starts at the batch-settled block,
+    // and the block after it travels without confirmations.
+    let mut settle2 = vec![
+        "settle".to_string(),
+        "--data".into(),
+        path("alice"),
+        "--network".into(),
+        network.clone(),
+        "--in".into(),
+        batched.clone(),
+    ];
+    for i in 0..3 {
+        settle2.extend(["--confirmation".into(), path(&format!("d{i}"))]);
+    }
+    let settle2: Vec<&str> = settle2.iter().map(String::as_str).collect();
+    ok_at(now, &settle2);
+    let (batched3, full3) = (path("pay3.batched"), path("pay3.full"));
+    ok_at(
+        now,
+        &[
+            "pay",
+            "--data",
+            &path("alice"),
+            "--network",
+            &network,
+            "--to",
+            &bob,
+            "--amount",
+            &(2 * ARX).to_string(),
+            "--out",
+            &batched3,
+            "--bundle",
+            "delta-batch",
+            "--out-full",
+            &full3,
+        ],
+    );
+    let (b3, f3) = (
+        std::fs::metadata(&batched3).unwrap().len(),
+        std::fs::metadata(&full3).unwrap().len(),
+    );
+    assert!(f3 > 7_500, "full delta bundle {f3} B");
+    assert!(b3 < 1_000, "batched bundle {b3} B");
+    let mut third = Vec::new();
+    for i in 0..3 {
+        let out = path(&format!("e{i}"));
+        let output = confirm(i, &batched3, &out);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        third.push(out);
+    }
+    let mut args: Vec<String> = [
+        "receive",
+        "--data",
+        &path("bob"),
+        "--network",
+        &network,
+        "--in",
+        &batched3,
+    ]
+    .map(String::from)
+    .to_vec();
+    for f in &third {
+        args.extend(["--confirmation".into(), f.clone()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    ok_at(now, &args);
+    let balance = ok_at(
+        now,
+        &["balance", "--data", &path("bob"), "--network", &network],
+    );
+    assert_eq!(balance, (7 * ARX).to_string());
+    println!("next payment: {f3} B with confirmations, {b3} B batched");
 }

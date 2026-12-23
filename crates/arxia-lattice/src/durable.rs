@@ -59,6 +59,7 @@
 //! of the storage medium gets an older wallet: that case is covered by
 //! confirmations from other nodes, not by local persistence.
 
+use crate::anchor::{BatchCertificate, InclusionProof};
 use crate::block::Block;
 use crate::equivocation::EquivocationProof;
 #[cfg(feature = "std")]
@@ -88,6 +89,10 @@ const EQUIVOCATION_PREFIX: &[u8] = b"w/e/";
 const RESERVE_PREFIX: &[u8] = b"w/r/";
 const SETTLEMENT_PREFIX: &[u8] = b"w/s/";
 const PQ_ISSUANCE_PREFIX: &[u8] = b"w/q/";
+/// Batch certificates, by header hash.
+const BATCH_PREFIX: &[u8] = b"w/a/";
+/// Batch settlements, by block hash: header hash, then inclusion proof.
+const BATCH_SETTLEMENT_PREFIX: &[u8] = b"w/t/";
 
 /// A [`Wallet`] persisted through a storage backend.
 pub struct DurableWallet<S: StorageBackend> {
@@ -351,13 +356,50 @@ impl<S: StorageBackend> DurableWallet<S> {
         } else {
             Vec::new()
         };
+        // Batches and the blocks they settle, also before the replay.
+        let mut batches: Vec<BatchCertificate> = Vec::new();
+        let mut batch_settlements: Vec<(Block, [u8; 32], InclusionProof)> = Vec::new();
+        if config.witnesses.is_some() {
+            let mut records: Vec<Vec<u8>> = Vec::new();
+            storage.scan_prefix(BATCH_PREFIX, &mut |_key, value| {
+                records.push(value.to_vec());
+                true
+            })?;
+            for record in &records {
+                batches.push(BatchCertificate::from_bytes(record).map_err(|_| undecodable())?);
+            }
+            let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            storage.scan_prefix(BATCH_SETTLEMENT_PREFIX, &mut |key, value| {
+                records.push((
+                    key[BATCH_SETTLEMENT_PREFIX.len()..].to_vec(),
+                    value.to_vec(),
+                ));
+                true
+            })?;
+            for (hash, value) in &records {
+                let Some(block) = by_hash.get(&hex::encode(hash)) else {
+                    continue;
+                };
+                if value.len() < 32 {
+                    return Err(undecodable());
+                }
+                let mut header = [0u8; 32];
+                header.copy_from_slice(&value[..32]);
+                let proof = InclusionProof::from_bytes(&value[32..]).map_err(|_| undecodable())?;
+                batch_settlements.push((block.clone(), header, proof));
+            }
+        }
         let mut wallet = Wallet::restore_with_config(
             &seed,
             config,
-            &issuance,
-            &pq_issuance,
-            &reserves,
-            &settlements,
+            crate::wallet::StoredRecords {
+                issuance: &issuance,
+                pq_issuance: &pq_issuance,
+                reserves: &reserves,
+                settlements: &settlements,
+                batches: &batches,
+                batch_settlements: &batch_settlements,
+            },
             blocks,
         )?;
 
@@ -654,6 +696,63 @@ impl<S: StorageBackend> DurableWallet<S> {
                 .map(|(key, value)| BatchOp::Put { key, value })
                 .collect();
             self.storage.apply_batch(&batch)
+        })();
+        if outcome.is_err() {
+            self.reopen_required = true;
+        }
+        outcome
+    }
+
+    /// Verify a batch certificate and make it durable. See
+    /// [`Ledger::add_batch`]. Returns whether a post-quantum roster
+    /// certified it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::ingest_batch`], plus any backend error.
+    ///
+    /// [`Ledger::add_batch`]: crate::Ledger::add_batch
+    pub fn ingest_batch(&mut self, certificate: &BatchCertificate) -> Result<bool, ArxiaError> {
+        self.ready()?;
+        let pq = self.wallet.ingest_batch(certificate)?;
+        let mut key = BATCH_PREFIX.to_vec();
+        key.extend_from_slice(&certificate.header.hash());
+        let value = certificate.to_bytes();
+        let outcome = self.storage.apply_batch(&[BatchOp::Put {
+            key: &key,
+            value: &value,
+        }]);
+        if outcome.is_err() {
+            self.reopen_required = true;
+        }
+        outcome.map(|()| pq)
+    }
+
+    /// Record that a certified batch this wallet holds settles `block`,
+    /// and make it durable. See [`Ledger::add_batch_settlement`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::ingest_batch_settlement`], plus any backend error.
+    ///
+    /// [`Ledger::add_batch_settlement`]: crate::Ledger::add_batch_settlement
+    pub fn ingest_batch_settlement(
+        &mut self,
+        block: &Block,
+        header: &[u8; 32],
+        proof: &InclusionProof,
+    ) -> Result<(), ArxiaError> {
+        self.ready()?;
+        self.wallet.ingest_batch_settlement(block, header, proof)?;
+        let outcome = (|| {
+            let mut key = BATCH_SETTLEMENT_PREFIX.to_vec();
+            key.extend_from_slice(&hex::decode(&block.hash).map_err(ArxiaError::HexDecode)?);
+            let mut value = header.to_vec();
+            value.extend_from_slice(&proof.to_bytes());
+            self.storage.apply_batch(&[BatchOp::Put {
+                key: &key,
+                value: &value,
+            }])
         })();
         if outcome.is_err() {
             self.reopen_required = true;

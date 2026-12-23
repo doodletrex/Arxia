@@ -68,6 +68,7 @@
 //! checks (referential + chain-continuity) have passed, so a
 //! rejected block never pollutes them.
 
+use crate::anchor::{BatchCertificate, InclusionProof};
 use crate::block::{Block, BlockType};
 use crate::equivocation::EquivocationProof;
 use crate::issuance::{IssuanceCertificate, IssuancePolicy, PqIssuanceCertificate};
@@ -149,6 +150,13 @@ pub struct Ledger {
     /// confirmations that prove it. A settled block is not subject to
     /// a freeze.
     settlements: BTreeMap<String, Vec<WitnessConfirmation>>,
+    /// Batch certificates this ledger verified, by header hash, and
+    /// whether a post-quantum roster certified each.
+    batches: BTreeMap<[u8; 32], (BatchCertificate, bool)>,
+    /// Blocks known to be final because a certified batch holds them:
+    /// the batch's header hash and the block's inclusion proof, by
+    /// block hash. Like `settlements`, and exempt from freezes alike.
+    batch_settlements: BTreeMap<String, ([u8; 32], InclusionProof)>,
 }
 
 impl Ledger {
@@ -170,6 +178,8 @@ impl Ledger {
             reserves: BTreeMap::new(),
             owner_freezes: BTreeMap::new(),
             settlements: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            batch_settlements: BTreeMap::new(),
         }
     }
 
@@ -296,7 +306,7 @@ impl Ledger {
     /// - Any error of [`Ledger::add_block`] for `block` itself.
     pub fn replace_with_settled(&mut self, block: &Block) -> Result<Vec<Block>, ArxiaError> {
         let refuse = |fault| Err(ArxiaError::Equivocation { fault });
-        if !self.settlements.contains_key(&block.hash) {
+        if !self.is_settled(&block.hash) {
             return refuse(EquivocationFault::NotAConflict);
         }
         let index = self
@@ -312,9 +322,9 @@ impl Ledger {
         if tail[0].hash == block.hash {
             return Ok(Vec::new());
         }
-        let depended_on = tail.iter().any(|held| {
-            self.settlements.contains_key(&held.hash) || self.consumed_sends.contains(&held.hash)
-        });
+        let depended_on = tail
+            .iter()
+            .any(|held| self.is_settled(&held.hash) || self.consumed_sends.contains(&held.hash));
         if depended_on {
             return refuse(EquivocationFault::CannotReplace);
         }
@@ -370,6 +380,142 @@ impl Ledger {
             return Err(error);
         }
         Ok(tail)
+    }
+
+    /// Whether the block with this hash is known to be final: by its
+    /// confirmations, or by a certified batch that holds it.
+    pub fn is_settled(&self, block_hash: &str) -> bool {
+        self.settlements.contains_key(block_hash) || self.batch_settlements.contains_key(block_hash)
+    }
+
+    /// Verify a batch certificate under the roster (or the previous one,
+    /// during its overlap) and keep it. Returns whether the roster that
+    /// certified it is post-quantum: then its signatures are hybrid, and
+    /// a block it holds is a hybrid checkpoint.
+    ///
+    /// The certificate is checked against the network it names: like a
+    /// confirmation, it is bound to the witnesses' keys, not to a
+    /// network this ledger knows.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessFault::NoRoster`] without a roster;
+    /// [`WitnessFault::BatchInvalid`] unless more than two thirds of a
+    /// roster's weight signed.
+    pub fn add_batch(&mut self, certificate: &BatchCertificate) -> Result<bool, ArxiaError> {
+        let roster = self.roster.as_ref().ok_or(ArxiaError::Witness {
+            fault: WitnessFault::NoRoster,
+        })?;
+        let pq = Self::certify(
+            certificate,
+            core::iter::once(roster).chain(roster.previous()),
+        )?;
+        self.batches
+            .insert(certificate.header.hash(), (certificate.clone(), pq));
+        Ok(pq)
+    }
+
+    /// Take back a batch certificate this ledger kept earlier, from its
+    /// own storage: as [`Ledger::add_batch`], and certified under an
+    /// earlier epoch of the roster chain also counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ledger::add_batch`].
+    pub fn restore_batch(&mut self, certificate: &BatchCertificate) -> Result<bool, ArxiaError> {
+        let roster = self.roster.as_ref().ok_or(ArxiaError::Witness {
+            fault: WitnessFault::NoRoster,
+        })?;
+        let pq = Self::certify(
+            certificate,
+            core::iter::once(roster)
+                .chain(roster.previous())
+                .chain(roster.history().iter()),
+        )?;
+        self.batches
+            .insert(certificate.header.hash(), (certificate.clone(), pq));
+        Ok(pq)
+    }
+
+    fn certify<'a>(
+        certificate: &BatchCertificate,
+        rosters: impl Iterator<Item = &'a WitnessRoster>,
+    ) -> Result<bool, ArxiaError> {
+        let network = certificate.header.network;
+        let mut pq = None;
+        for roster in rosters {
+            if certificate.verify(&network, roster).is_ok() {
+                pq = Some(pq.unwrap_or(false) || roster.pq().is_some());
+            }
+        }
+        pq.ok_or(ArxiaError::Witness {
+            fault: WitnessFault::BatchInvalid,
+        })
+    }
+
+    /// The batch certificate with this header hash, if this ledger holds it.
+    pub fn batch(&self, header_hash: &[u8; 32]) -> Option<&BatchCertificate> {
+        self.batches
+            .get(header_hash)
+            .map(|(certificate, _)| certificate)
+    }
+
+    /// Every batch certificate this ledger holds.
+    pub fn batches(&self) -> impl Iterator<Item = &BatchCertificate> {
+        self.batches.values().map(|(certificate, _)| certificate)
+    }
+
+    /// Record that `block` is final because the certified batch with
+    /// header hash `header` holds it: `proof` leads from the block's leaf
+    /// (its account, position and hash) to the batch root. The block
+    /// itself does not need to be in the ledger yet.
+    ///
+    /// # Errors
+    ///
+    /// - [`WitnessFault::BatchUnknown`] if this ledger holds no such batch.
+    /// - [`WitnessFault::BatchInvalid`] if the leaf is not this block's,
+    ///   or the proof does not lead to the root.
+    /// - Any error of [`verify_block`] if `block` is not authentic.
+    pub fn add_batch_settlement(
+        &mut self,
+        block: &Block,
+        header: &[u8; 32],
+        proof: &InclusionProof,
+    ) -> Result<(), ArxiaError> {
+        verify_block(block)?;
+        let (certificate, _) = self.batches.get(header).ok_or(ArxiaError::Witness {
+            fault: WitnessFault::BatchUnknown,
+        })?;
+        let invalid = ArxiaError::Witness {
+            fault: WitnessFault::BatchInvalid,
+        };
+        let leaf = &proof.leaf;
+        if hex::encode(leaf.account) != block.account
+            || leaf.position != block.nonce
+            || hex::encode(leaf.block_hash) != block.hash
+            || proof.root(&certificate.header.network) != certificate.header.root
+        {
+            return Err(invalid);
+        }
+        self.batch_settlements
+            .insert(block.hash.clone(), (*header, proof.clone()));
+        Ok(())
+    }
+
+    /// The batch and inclusion proof that settled the block with this
+    /// hash, if a batch did.
+    pub fn batch_settlement_for(&self, block_hash: &str) -> Option<(&[u8; 32], &InclusionProof)> {
+        self.batch_settlements
+            .get(block_hash)
+            .map(|(header, proof)| (header, proof))
+    }
+
+    /// Every batch settlement this ledger holds: block hash, header hash
+    /// and proof.
+    pub fn batch_settlements(&self) -> impl Iterator<Item = (&str, &[u8; 32], &InclusionProof)> {
+        self.batch_settlements
+            .iter()
+            .map(|(hash, (header, proof))| (hash.as_str(), header, proof))
     }
 
     /// The confirmations that settled the block with this hash, if it
@@ -679,6 +825,11 @@ impl Ledger {
             self.settlements
                 .get(&block.hash)
                 .is_some_and(|confirmations| final_under_pq(block, confirmations, roster))
+                || self
+                    .batch_settlements
+                    .get(&block.hash)
+                    .and_then(|(header, _)| self.batches.get(header))
+                    .is_some_and(|(_, pq)| *pq)
         })
     }
 
@@ -732,7 +883,7 @@ impl Ledger {
         // never saw. The witnesses replayed what precedes it; their
         // confirmations stand for that history, and the balance the
         // block states is taken as the starting balance.
-        if block.nonce > 1 && self.settlements.contains_key(&block.hash) {
+        if block.nonce > 1 && self.is_settled(&block.hash) {
             let last_held = self
                 .chains
                 .get(&block.account)
@@ -817,7 +968,7 @@ impl Ledger {
                     // A SEND in the frozen part of an account that
                     // equivocated can no longer be received, unless
                     // the witnesses settled it.
-                    if !self.settlements.contains_key(source_hash) {
+                    if !self.is_settled(source_hash) {
                         self.check_not_frozen(&send_info.account, send_info.nonce)?;
                     }
                     credited_amount = send_info.amount;
@@ -842,7 +993,7 @@ impl Ledger {
         // Nothing new is accepted from an account at or after the
         // position where it signed two blocks, except a block the
         // witnesses settled.
-        if !self.settlements.contains_key(&block.hash) {
+        if !self.is_settled(&block.hash) {
             self.check_not_frozen(&block.account, block.nonce)?;
         }
 

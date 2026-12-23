@@ -41,6 +41,7 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::anchor::{BatchCertificate, InclusionProof};
 use crate::block::Block;
 use crate::chain::{AccountChain, VectorClock};
 use crate::equivocation::EquivocationProof;
@@ -50,6 +51,24 @@ use crate::reserve::ReserveCertificate;
 use crate::validation::verify_block;
 use crate::witness::{WitnessConfirmation, WitnessRoster};
 use arxia_core::{ArxiaError, IssuanceFault};
+
+/// What a device kept on its own storage besides its blocks, taken back by
+/// [`Wallet::restore_with_config`] before the blocks are replayed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StoredRecords<'a> {
+    /// Issuance certificates.
+    pub issuance: &'a [IssuanceCertificate],
+    /// Post-quantum issuance certificates.
+    pub pq_issuance: &'a [PqIssuanceCertificate],
+    /// Reserve certificates.
+    pub reserves: &'a [ReserveCertificate],
+    /// Settled blocks with their confirmations.
+    pub settlements: &'a [(Block, Vec<WitnessConfirmation>)],
+    /// Batch certificates.
+    pub batches: &'a [BatchCertificate],
+    /// Blocks a batch settled: block, batch header hash, inclusion proof.
+    pub batch_settlements: &'a [(Block, [u8; 32], InclusionProof)],
+}
 
 /// What a wallet's ledger is configured with. Both parts are optional;
 /// the default has neither.
@@ -163,12 +182,17 @@ impl Wallet {
     pub fn restore_with_config(
         seed: &[u8; 32],
         config: WalletConfig,
-        issuance: &[IssuanceCertificate],
-        pq_issuance: &[PqIssuanceCertificate],
-        reserves: &[ReserveCertificate],
-        settlements: &[(Block, Vec<WitnessConfirmation>)],
+        records: StoredRecords<'_>,
         blocks: impl IntoIterator<Item = Block>,
     ) -> Result<Self, ArxiaError> {
+        let StoredRecords {
+            issuance,
+            pq_issuance,
+            reserves,
+            settlements,
+            batches,
+            batch_settlements,
+        } = records;
         let mut ledger = config.ledger();
         for certificate in issuance {
             ledger.add_issuance(certificate)?;
@@ -186,6 +210,12 @@ impl Wallet {
         // for its account.
         for (block, confirmations) in settlements {
             ledger.restore_settlement(block, confirmations)?;
+        }
+        for certificate in batches {
+            ledger.restore_batch(certificate)?;
+        }
+        for (block, header, proof) in batch_settlements {
+            ledger.add_batch_settlement(block, header, proof)?;
         }
         Self::replay(seed, ledger, blocks)
     }
@@ -401,9 +431,7 @@ impl Wallet {
             // and let the held one go, where that is safe. A wallet
             // never does this to its own account: it only signs on
             // top of what it signed.
-            if block.account != self.account.id()
-                && self.ledger.settlement_for(&block.hash).is_some()
-            {
+            if block.account != self.account.id() && self.ledger.is_settled(&block.hash) {
                 if let Ok(removed) = self.ledger.replace_with_settled(block) {
                     self.replaced.extend(removed);
                     return Ok(());
@@ -438,6 +466,30 @@ impl Wallet {
         confirmations: &[WitnessConfirmation],
     ) -> Result<(), ArxiaError> {
         self.ledger.add_settlement(block, confirmations)
+    }
+
+    /// Verify and keep a batch certificate. See [`Ledger::add_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Any error of [`Ledger::add_batch`].
+    pub fn ingest_batch(&mut self, certificate: &BatchCertificate) -> Result<bool, ArxiaError> {
+        self.ledger.add_batch(certificate)
+    }
+
+    /// Record that a certified batch holds `block`. See
+    /// [`Ledger::add_batch_settlement`].
+    ///
+    /// # Errors
+    ///
+    /// Any error of [`Ledger::add_batch_settlement`].
+    pub fn ingest_batch_settlement(
+        &mut self,
+        block: &Block,
+        header: &[u8; 32],
+        proof: &InclusionProof,
+    ) -> Result<(), ArxiaError> {
+        self.ledger.add_batch_settlement(block, header, proof)
     }
 
     /// Accept an equivocation proof from another device and freeze the
