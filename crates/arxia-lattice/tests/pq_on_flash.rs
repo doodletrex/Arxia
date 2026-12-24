@@ -260,3 +260,116 @@ fn a_power_cut_while_hybrid_confirmations_are_kept_leaves_all_or_nothing() {
         "both sides of the cut were reached: {outcomes:?}"
     );
 }
+
+/// A batch of one, certified by three post-quantum witnesses, and the
+/// payment's inclusion proof.
+fn batch_of(payment: &arxia_lattice::Block) -> (BatchCertificate, InclusionProof) {
+    let hex32 = |text: &str| <[u8; 32]>::try_from(hex::decode(text).unwrap().as_slice()).unwrap();
+    let leaves = vec![Leaf {
+        account: hex32(&payment.account),
+        position: payment.nonce,
+        block_hash: hex32(&payment.hash),
+    }];
+    let header = BatchHeader::new(NET, 1, 1, [0; 32], &leaves, 1_000).unwrap();
+    let signatures = WITNESS_SEEDS[..3]
+        .iter()
+        .map(|seed| {
+            let pq = pq_seed_of(*seed);
+            BatchSignature::sign(&SigningKey::from_bytes(&[*seed; 32]), Some(&pq), &header).unwrap()
+        })
+        .collect();
+    let proof = InclusionProof::build(&NET, &leaves, &leaves[0].account).unwrap();
+    (BatchCertificate { header, signatures }, proof)
+}
+
+#[test]
+fn a_snapshot_and_the_records_journaled_after_it_survive_a_power_cycle() {
+    // Phase 12: a snapshot of the empty wallet, then everything after it
+    // journaled: the issuance certificate, the opening, a payment, its
+    // settlement, a batch and the batch settlement.
+    let mut world = World::new();
+    let flash = FaultyFlash::healthy();
+    let mut alice = open(&flash, &world.config, 1);
+    alice.checkpoint().unwrap();
+    assert_eq!(alice.snapshot_at(), Some(0));
+    let mut certificate = IssuanceCertificate::new(alice.id(), 100 * ARX).unwrap();
+    certificate
+        .sign(world.config.issuance.as_ref().unwrap(), &world.issuer)
+        .unwrap();
+    alice.open_certified(&certificate).unwrap();
+    let (bob, _) = world.device(2);
+    let (payment, confirmations) = world.confirm(&mut alice, bob.id(), 10 * ARX);
+    alice.ingest_settlement(&payment, &confirmations).unwrap();
+    let (batch, proof) = batch_of(&payment);
+    let header = batch.header.hash();
+    assert!(alice.ingest_batch(&batch).unwrap());
+    alice
+        .ingest_batch_settlement(&payment, &header, &proof)
+        .unwrap();
+    drop(alice);
+
+    let alice = reopen(&flash, &world.config);
+    assert_eq!(alice.opened_from_snapshot(), Some(0));
+    assert_eq!(alice.balance(), 90 * ARX);
+    assert_eq!(alice.batch_certificate(&header), Some(batch));
+    assert!(alice
+        .wallet()
+        .ledger()
+        .batch_settlement_for(&payment.hash)
+        .is_some());
+    assert_eq!(alice.settlement_confirmations(&payment.hash).len(), 3);
+    let from_snapshot = alice.wallet().ledger().snapshot().unwrap();
+
+    // The same wallet as replaying the whole history.
+    let mut storage = alice.into_storage();
+    assert!(arxia_storage::StorageBackend::delete(&mut storage, b"w/z").unwrap());
+    let full = DurableWallet::open_with_config(storage, world.config.clone()).unwrap();
+    assert_eq!(full.opened_from_snapshot(), None);
+    assert_eq!(full.wallet().ledger().snapshot().unwrap(), from_snapshot);
+}
+
+#[test]
+fn a_power_cut_while_the_snapshot_is_written_loses_nothing() {
+    // Phase 12: the flash is cut after `cut` writes while the receiver
+    // stores its snapshot. After power returns it opens with the same
+    // ledger, from the new snapshot or by replaying its history.
+    let mut world = World::new();
+    let (mut alice, _) = world.funded(1, 100 * ARX);
+    let bob_seed = 2u8;
+    let (bob, _) = world.device(bob_seed);
+    let bob_id = bob.id().to_string();
+    drop(bob);
+    let (payment, confirmations) = world.confirm(&mut alice, &bob_id, 25 * ARX);
+
+    let mut outcomes = [0usize; 2];
+    for cut in 0..80 {
+        let flash = FaultyFlash::healthy();
+        let mut bob = open(&flash, &world.config, bob_seed);
+        bob.open_account(0).unwrap();
+        receive_final(&mut bob, &payment, &confirmations, &world.roster).unwrap();
+        let expected = bob.wallet().ledger().snapshot().unwrap();
+        flash.arm_cut(cut);
+        let written = bob.checkpoint().is_ok();
+        drop(bob);
+        flash.heal();
+        let bob = reopen(&flash, &world.config);
+        assert_eq!(bob.balance(), 25 * ARX, "cut {cut}");
+        assert_eq!(bob.settlement_confirmations(&payment.hash).len(), 3);
+        assert_eq!(
+            bob.wallet().ledger().snapshot().unwrap(),
+            expected,
+            "cut {cut}"
+        );
+        match bob.opened_from_snapshot() {
+            Some(_) => outcomes[1] += 1,
+            None => {
+                assert!(!written, "cut {cut}: a snapshot reported written is used");
+                outcomes[0] += 1;
+            }
+        }
+    }
+    assert!(
+        outcomes[0] > 0 && outcomes[1] > 0,
+        "both sides of the cut were reached: {outcomes:?}"
+    );
+}

@@ -1499,6 +1499,316 @@ impl Default for Ledger {
     }
 }
 
+/// Writes the fields of a ledger snapshot (see [`Ledger::snapshot`]).
+struct SnapshotWriter(Vec<u8>);
+
+impl SnapshotWriter {
+    fn u64(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+    fn len(&mut self, value: usize) {
+        self.0.extend_from_slice(&(value as u32).to_be_bytes());
+    }
+    fn bytes(&mut self, value: &[u8]) {
+        self.len(value.len());
+        self.0.extend_from_slice(value);
+    }
+    fn id(&mut self, value: &[u8; 32]) {
+        self.0.extend_from_slice(value);
+    }
+}
+
+/// Reads what [`SnapshotWriter`] wrote. Every read fails rather than
+/// running past the end.
+struct SnapshotReader<'a>(&'a [u8]);
+
+impl<'a> SnapshotReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ArxiaError> {
+        if self.0.len() < n {
+            return Err(snapshot_invalid());
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn u64(&mut self) -> Result<u64, ArxiaError> {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        Ok(u64::from_be_bytes(bytes))
+    }
+    fn len(&mut self) -> Result<usize, ArxiaError> {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        let len = u32::from_be_bytes(bytes) as usize;
+        // No count or length can exceed what is left to read.
+        if len > self.0.len() {
+            return Err(snapshot_invalid());
+        }
+        Ok(len)
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], ArxiaError> {
+        let len = self.len()?;
+        self.take(len)
+    }
+    fn string(&mut self) -> Result<String, ArxiaError> {
+        core::str::from_utf8(self.bytes()?)
+            .map(ToString::to_string)
+            .map_err(|_| snapshot_invalid())
+    }
+    fn id(&mut self) -> Result<[u8; 32], ArxiaError> {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(self.take(32)?);
+        Ok(id)
+    }
+    fn flag(&mut self) -> Result<bool, ArxiaError> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(snapshot_invalid()),
+        }
+    }
+}
+
+fn snapshot_invalid() -> ArxiaError {
+    ArxiaError::Storage {
+        fault: arxia_core::StorageFault::RecordUndecodable,
+    }
+}
+
+const SNAPSHOT_FORMAT: u8 = 1;
+
+impl Ledger {
+    /// Encode what this ledger holds, for [`Ledger::restore_snapshot`].
+    ///
+    /// Only a ledger that keeps its bodies on storage
+    /// ([`Ledger::keep_bodies`]) is encoded: the snapshot carries what
+    /// such a ledger holds in memory, which is bounded by its accounts
+    /// once it is pruned. The issuance policy and the witness roster are
+    /// not in it: they come from the wallet's configuration. Returns
+    /// `None` for a ledger that keeps its bodies.
+    ///
+    /// The snapshot is not signed: whoever stores it must authenticate
+    /// it (see [`crate::DurableWallet::checkpoint`]).
+    pub fn snapshot(&self) -> Option<Vec<u8>> {
+        if self.bodies {
+            return None;
+        }
+        let mut w = SnapshotWriter(Vec::new());
+        w.0.push(SNAPSHOT_FORMAT);
+        w.u64(self.total_supply);
+        w.len(self.chains.len());
+        for (account, chain) in &self.chains {
+            w.bytes(account.as_bytes());
+            w.len(chain.len());
+            for block in chain {
+                w.bytes(&crate::serialization::to_compact_bytes(block).ok()?);
+            }
+        }
+        w.len(self.send_index.len());
+        for (hash, info) in &self.send_index {
+            w.id(hash);
+            w.id(&info.destination);
+            w.u64(info.amount);
+            w.id(&info.account);
+            w.u64(info.nonce);
+        }
+        w.len(self.consumed_sends.len());
+        for hash in &self.consumed_sends {
+            w.id(hash);
+        }
+        w.len(self.certificates.len());
+        for (account, certificate) in &self.certificates {
+            w.bytes(account.as_bytes());
+            w.bytes(&certificate.to_bytes());
+        }
+        w.len(self.pq_certificates.len());
+        for (account, (amount, _)) in &self.pq_certificates {
+            w.bytes(account.as_bytes());
+            w.u64(*amount);
+        }
+        w.len(self.equivocations.len());
+        for (account, proof) in &self.equivocations {
+            w.bytes(account.as_bytes());
+            w.bytes(&proof.to_bytes().ok()?);
+        }
+        w.len(self.reserves.len());
+        for (account, certificate) in &self.reserves {
+            w.bytes(account.as_bytes());
+            let records = certificate.to_records().ok()?;
+            w.len(records.len());
+            for record in &records {
+                w.bytes(record);
+            }
+        }
+        w.len(self.owner_freezes.len());
+        for (account, nonce) in &self.owner_freezes {
+            w.bytes(account.as_bytes());
+            w.u64(*nonce);
+        }
+        w.len(self.settlements.len());
+        for (hash, settled) in &self.settlements {
+            w.bytes(hash.as_bytes());
+            w.0.push(u8::from(settled.hybrid));
+        }
+        w.len(self.batches.len());
+        for (hash, held) in &self.batches {
+            w.id(hash);
+            w.bytes(&held.header.to_bytes());
+            w.0.push(u8::from(held.pq));
+        }
+        w.len(self.batch_settlements.len());
+        for (hash, (header, proof)) in &self.batch_settlements {
+            w.bytes(hash.as_bytes());
+            w.id(header);
+            w.bytes(&proof.to_bytes());
+        }
+        w.len(self.covered_origins.len());
+        for account in &self.covered_origins {
+            w.bytes(account.as_bytes());
+        }
+        Some(w.0)
+    }
+
+    /// Take back the state [`Ledger::snapshot`] encoded, into a ledger
+    /// that has only its configuration (issuance policy and roster)
+    /// set. The ledger then keeps its bodies on storage.
+    ///
+    /// Nothing in the snapshot is verified again: it must come from this
+    /// device, authenticated. The ledger is left as it was if it does
+    /// not decode.
+    ///
+    /// # Errors
+    ///
+    /// [`arxia_core::StorageFault::RecordUndecodable`] if `bytes` is
+    /// not a snapshot of this format.
+    pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), ArxiaError> {
+        let mut r = SnapshotReader(bytes);
+        if r.take(1)?[0] != SNAPSHOT_FORMAT {
+            return Err(snapshot_invalid());
+        }
+        let total_supply = r.u64()?;
+        let mut chains = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            let count = r.len()?;
+            let mut chain = Vec::with_capacity(count);
+            for _ in 0..count {
+                chain.push(
+                    crate::serialization::from_compact_bytes(r.bytes()?)
+                        .map_err(|_| snapshot_invalid())?,
+                );
+            }
+            chains.insert(account, chain);
+        }
+        let mut send_index = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let hash = r.id()?;
+            let info = SendInfo {
+                destination: r.id()?,
+                amount: r.u64()?,
+                account: r.id()?,
+                nonce: r.u64()?,
+            };
+            send_index.insert(hash, info);
+        }
+        let mut consumed_sends = BTreeSet::new();
+        for _ in 0..r.len()? {
+            consumed_sends.insert(r.id()?);
+        }
+        let mut certificates = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            let certificate =
+                IssuanceCertificate::from_bytes(r.bytes()?).map_err(|_| snapshot_invalid())?;
+            certificates.insert(account, certificate);
+        }
+        let mut pq_certificates = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            pq_certificates.insert(account, (r.u64()?, None));
+        }
+        let mut equivocations = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            let proof =
+                EquivocationProof::from_bytes(r.bytes()?).map_err(|_| snapshot_invalid())?;
+            equivocations.insert(account, proof);
+        }
+        let mut reserves = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            let count = r.len()?;
+            let mut records = Vec::with_capacity(count);
+            for _ in 0..count {
+                records.push(r.bytes()?.to_vec());
+            }
+            let certificate =
+                ReserveCertificate::from_records(&records).map_err(|_| snapshot_invalid())?;
+            reserves.insert(account, certificate);
+        }
+        let mut owner_freezes = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let account = r.string()?;
+            owner_freezes.insert(account, r.u64()?);
+        }
+        let mut settlements = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let hash = r.string()?;
+            let hybrid = r.flag()?;
+            settlements.insert(
+                hash,
+                Settled {
+                    confirmations: Vec::new(),
+                    hybrid,
+                },
+            );
+        }
+        let mut batches = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let hash = r.id()?;
+            let header = BatchHeader::from_bytes(r.bytes()?).map_err(|_| snapshot_invalid())?;
+            let pq = r.flag()?;
+            batches.insert(
+                hash,
+                HeldBatch {
+                    header,
+                    pq,
+                    certificate: None,
+                },
+            );
+        }
+        let mut batch_settlements = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let hash = r.string()?;
+            let header = r.id()?;
+            let proof = InclusionProof::from_bytes(r.bytes()?).map_err(|_| snapshot_invalid())?;
+            batch_settlements.insert(hash, (header, proof));
+        }
+        let mut covered_origins = BTreeSet::new();
+        for _ in 0..r.len()? {
+            covered_origins.insert(r.string()?);
+        }
+        if !r.0.is_empty() {
+            return Err(snapshot_invalid());
+        }
+        self.total_supply = total_supply;
+        self.chains = chains;
+        self.send_index = send_index;
+        self.consumed_sends = consumed_sends;
+        self.certificates = certificates;
+        self.pq_certificates = pq_certificates;
+        self.equivocations = equivocations;
+        self.reserves = reserves;
+        self.owner_freezes = owner_freezes;
+        self.settlements = settlements;
+        self.batches = batches;
+        self.batch_settlements = batch_settlements;
+        self.covered_origins = covered_origins;
+        self.bodies = false;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

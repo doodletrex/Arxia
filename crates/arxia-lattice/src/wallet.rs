@@ -86,7 +86,7 @@ pub struct WalletConfig {
 }
 
 impl WalletConfig {
-    fn ledger(self) -> Ledger {
+    pub(crate) fn ledger(self) -> Ledger {
         let mut ledger = match self.issuance {
             Some(policy) => Ledger::with_issuance(policy),
             None => Ledger::new(),
@@ -270,17 +270,23 @@ impl Wallet {
         for block in blocks {
             ledger.add_block(block)?;
         }
+        Ok(Self::from_ledger(seed, ledger))
+    }
+
+    /// A wallet over a ledger already rebuilt; its own account state is
+    /// taken from the ledger's copy of the account's chain.
+    pub(crate) fn from_ledger(seed: &[u8; 32], ledger: Ledger) -> Self {
         let account_id = AccountChain::from_validated(seed, &[]).id().to_string();
         let own_blocks = ledger
             .get_chain(&account_id)
             .map_or(&[][..], |chain| chain.as_slice());
         let account = AccountChain::from_validated(seed, own_blocks);
-        Ok(Self {
+        Self {
             account,
             ledger,
             vclock: VectorClock::new(),
             replaced: Vec::new(),
-        })
+        }
     }
 
     /// Drop from memory the settled prefix of `account`'s chain (see

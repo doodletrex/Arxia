@@ -14,7 +14,8 @@
 //!   unsettled tail stays in memory by design.
 //!
 //! Phase 11 (ledger kept on storage) bounds what stays in memory: it
-//! grows with the accounts, not with the payments.
+//! grows with the accounts, not with the payments. Phase 12 (streaming
+//! replay) bounds the peak while the wallet opens in the same way.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -22,15 +23,21 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use arxia_lattice::witness::{receive_final, PqRules, Witness, WitnessConfirmation, WitnessRoster};
 use arxia_lattice::{DurableWallet, IssuanceCertificate, IssuancePolicy, WalletConfig};
-use arxia_storage::MemoryStorage;
+use arxia_storage::{MemoryStorage, StorageBackend};
 use ed25519_dalek::SigningKey;
 
 struct Counting;
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+fn grew(by: isize) {
+    let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        grew(layout.size() as isize);
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -38,10 +45,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LIVE.fetch_add(
-            new_size as isize - layout.size() as isize,
-            Ordering::Relaxed,
-        );
+        grew(new_size as isize - layout.size() as isize);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -85,22 +89,57 @@ fn config(issuer: &SigningKey) -> (WalletConfig, WitnessRoster) {
     )
 }
 
-/// Live heap held by a wallet reopened from `storage`.
-fn held_after_reopen(storage: MemoryStorage, config: &WalletConfig) -> (isize, MemoryStorage) {
+/// Live heap held by a wallet reopened from `storage`, and the most the
+/// heap grew while it opened.
+fn held_after_reopen(
+    storage: MemoryStorage,
+    config: &WalletConfig,
+) -> ((isize, isize), MemoryStorage) {
     let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let wallet = DurableWallet::open_with_config(storage, config.clone()).unwrap();
+    let took = started.elapsed();
     let held = LIVE.load(Ordering::Relaxed) - before;
+    let peak = PEAK.load(Ordering::Relaxed) - before;
     println!(
-        "  {:?}, own chain {}",
+        "  {:?}, own chain {}, opened in {took:?} from snapshot {:?}",
         wallet.wallet().ledger().counts(),
-        wallet.chain().len()
+        wallet.chain().len(),
+        wallet.opened_from_snapshot()
     );
-    (held, wallet.into_storage())
+    ((held, peak), wallet.into_storage())
 }
 
-/// Run `n` payments; return the heap a reopened witness and a reopened
-/// receiver hold.
-fn scenario(n: usize) -> (isize, isize) {
+/// A copy of `storage` without the wallet's snapshot.
+fn without_snapshot(storage: &MemoryStorage) -> MemoryStorage {
+    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    storage
+        .scan_prefix(b"", &mut |key, value| {
+            if key != b"w/z" {
+                records.push((key.to_vec(), value.to_vec()));
+            }
+            true
+        })
+        .unwrap();
+    let mut out = MemoryStorage::default();
+    for (key, value) in &records {
+        out.put(key, value).unwrap();
+    }
+    out
+}
+
+/// (heap held after opening, peak while opening), for a witness and a
+/// receiver, opened by a full replay and from the snapshot.
+struct Measured {
+    w: (isize, isize),
+    b: (isize, isize),
+    ws: (isize, isize),
+    bs: (isize, isize),
+}
+
+/// Run `n` payments; measure the reopened witness and receiver.
+fn scenario(n: usize) -> Measured {
     let issuer = SigningKey::from_bytes(&[200; 32]);
     let (config, roster) = config(&issuer);
     let mut alice =
@@ -129,8 +168,10 @@ fn scenario(n: usize) -> (isize, isize) {
             )
         })
         .collect();
+    let mut first_payment = None;
     for _ in 0..n {
         let payment = alice.send(bob.id(), ARX).unwrap();
+        first_payment.get_or_insert_with(|| payment.clone());
         let bundle = alice.delta_bundle(&payment);
         let confirmations: Vec<WitnessConfirmation> = witnesses
             .iter_mut()
@@ -157,23 +198,44 @@ fn scenario(n: usize) -> (isize, isize) {
         }
     }
     let witness_store = witnesses.remove(0).into_wallet().into_storage();
-    let (w, _) = held_after_reopen(witness_store, &config);
-    let (b, _) = held_after_reopen(bob.into_storage(), &config);
-    (w, b)
+    let bob_store = bob.into_storage();
+    // Phase 12: the wallets took a snapshot every SNAPSHOT_EVERY records
+    // (none yet after 10 payments). Each is opened twice: replaying the
+    // whole history (the snapshot removed), and as stored.
+    let (w, _) = held_after_reopen(without_snapshot(&witness_store), &config);
+    let (b, _) = held_after_reopen(without_snapshot(&bob_store), &config);
+    let (ws, _) = held_after_reopen(witness_store, &config);
+    let (bs, bob_store) = held_after_reopen(bob_store, &config);
+    // The first payment's receive was pruned from memory with the
+    // settled history, and the reopened wallet still refuses to take
+    // the payment in twice.
+    let mut bob = DurableWallet::open_with_config(bob_store, config.clone()).unwrap();
+    let balance = bob.balance();
+    assert!(bob.receive(&first_payment.unwrap()).is_err());
+    assert_eq!(bob.balance(), balance);
+    Measured { w, b, ws, bs }
 }
 
 #[test]
 fn memory_held_after_reopening_grows_with_accounts_not_payments() {
-    let (w10, b10) = scenario(10);
-    let (w40, b40) = scenario(40);
+    let at10 = scenario(10);
+    let at40 = scenario(40);
+    let ((w10, wp10), (b10, bp10)) = (at10.w, at10.b);
+    let ((w40, wp40), (b40, bp40)) = (at40.w, at40.b);
     let per_payment = |a: isize, b: isize| (b - a) / 30;
+    let show = |what: &str, a: isize, b: isize| {
+        println!(
+            "{what}: {a} B after 10 payments, {b} B after 40 ({} B per payment)",
+            per_payment(a, b)
+        );
+    };
+    show("reopened witness", w10, w40);
+    show("reopened receiver", b10, b40);
+    show("witness peak while opening (full replay)", wp10, wp40);
+    show("receiver peak while opening (full replay)", bp10, bp40);
     println!(
-        "reopened witness: {w10} B after 10 payments, {w40} B after 40 ({} B per payment)",
-        per_payment(w10, w40)
-    );
-    println!(
-        "reopened receiver: {b10} B after 10 payments, {b40} B after 40 ({} B per payment)",
-        per_payment(b10, b40)
+        "after 40 payments, opened from the snapshot: witness holds {} B (peak {} B), receiver {} B (peak {} B)",
+        at40.ws.0, at40.ws.1, at40.bs.0, at40.bs.1
     );
     if std::env::var_os("ARXIA_MEMORY_BASELINE").is_some() {
         return;
@@ -186,4 +248,19 @@ fn memory_held_after_reopening_grows_with_accounts_not_payments() {
     // at 170 B and 341 B.
     assert!(per_payment(w10, w40) < 300, "witness memory per payment");
     assert!(per_payment(b10, b40) < 500, "receiver memory per payment");
+    // Phase 12 (streaming replay): opening reads one block at a time and
+    // prunes as it goes. Before it, the peak while opening was the whole
+    // history: 27,559 B per payment, about 1 MB after 40 payments.
+    assert!(per_payment(wp10, wp40) < 1_000, "witness peak per payment");
+    assert!(per_payment(bp10, bp40) < 1_000, "receiver peak per payment");
+    assert!(wp40 < 200_000 && bp40 < 200_000, "peak while opening");
+    // Opening from the snapshot gives the same wallet, within the same
+    // bounds.
+    for (snapshot, full) in [(at40.ws, at40.w), (at40.bs, at40.b)] {
+        assert!(
+            snapshot.0 < full.0 + 8_000,
+            "held after opening from the snapshot"
+        );
+        assert!(snapshot.1 < 200_000, "peak while opening from the snapshot");
+    }
 }
