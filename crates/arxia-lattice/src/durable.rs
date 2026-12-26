@@ -35,7 +35,8 @@
 //!
 //! # Snapshots
 //!
-//! Every [`SNAPSHOT_EVERY`] records, the wallet stores a snapshot of its
+//! Once [`SNAPSHOT_BYTES`] of records, or [`SNAPSHOT_EVERY`] records,
+//! were written since the last one, the wallet stores a snapshot of its
 //! pruned ledger ([`DurableWallet::checkpoint`]); the records written
 //! after it are listed in a journal. An open then starts from the
 //! snapshot and replays only those records. The snapshot is not checked
@@ -132,6 +133,14 @@ const SNAPSHOT_CONTEXT: &str = "arxia-lattice 2026 wallet snapshot v1";
 /// After this many records since the last snapshot, the wallet takes a
 /// new one.
 pub const SNAPSHOT_EVERY: u64 = 64;
+/// After this many bytes of records since the last snapshot, the wallet
+/// takes a new one, whatever their number. An open replays (and
+/// verifies) what was written after the snapshot, and under a
+/// post-quantum roster one payment's settlement is about 10 KB of
+/// signatures: on a phone-class processor 64 records took up to 3 s to
+/// replay, at every open (phase 13). About three payments' worth bounds
+/// that to a fraction of a second.
+pub const SNAPSHOT_BYTES: u64 = 32 * 1024;
 
 /// A [`Wallet`] persisted through a storage backend.
 pub struct DurableWallet<S: StorageBackend> {
@@ -148,6 +157,10 @@ pub struct DurableWallet<S: StorageBackend> {
     fingerprint: [u8; 32],
     /// The sequence of the snapshot this wallet opened from, if it did.
     opened_from: Option<u64>,
+    /// About how many bytes of records an open would replay after the
+    /// snapshot (all of them without one): from the open's own replay,
+    /// plus what was written since.
+    replay_bytes: u64,
 }
 
 fn block_key(sequence: u64) -> Vec<u8> {
@@ -335,22 +348,25 @@ fn restore_certificates<S: StorageBackend>(
     Ok(())
 }
 
-/// The confirmations stored for the block with this hash.
+/// The confirmations stored for the block with this hash, and the
+/// bytes read.
 fn stored_confirmations<S: StorageBackend>(
     storage: &S,
     hash: &[u8],
-) -> Result<Vec<WitnessConfirmation>, ArxiaError> {
+) -> Result<(Vec<WitnessConfirmation>, u64), ArxiaError> {
     let mut prefix = SETTLEMENT_PREFIX.to_vec();
     prefix.extend_from_slice(hash);
     let mut confirmations: Vec<WitnessConfirmation> = Vec::new();
+    let mut bytes = 0u64;
     each_record(storage, &prefix, &mut |key, value| {
         // The key is the prefix and a one-byte index.
         if key.len() == prefix.len() + 1 {
+            bytes += value.len() as u64;
             confirmations.push(WitnessConfirmation::from_bytes(value).map_err(|_| undecodable())?);
         }
         Ok(())
     })?;
-    Ok(confirmations)
+    Ok((confirmations, bytes))
 }
 
 /// The batch settlement stored for the block with this hash: the batch
@@ -406,7 +422,8 @@ fn find_block<S: StorageBackend>(
 /// just before the block (it may be the first one held for its
 /// account), and the account is pruned after it, so memory stays at
 /// what the ledger rules need. With `journal`, the journal records
-/// (written after a snapshot) are applied too.
+/// (written after a snapshot) are applied too. Returns about how many
+/// bytes of records it read.
 fn replay<S: StorageBackend>(
     storage: &S,
     ledger: &mut Ledger,
@@ -414,13 +431,21 @@ fn replay<S: StorageBackend>(
     to: u64,
     witnessed: bool,
     journal: bool,
-) -> Result<(), ArxiaError> {
+) -> Result<u64, ArxiaError> {
+    let mut bytes = 0u64;
     for sequence in from..to {
         if let Some(record) = storage.get(&block_key(sequence))? {
+            bytes += record.len() as u64;
             let block = from_compact_bytes(&record).map_err(|_| undecodable())?;
             if witnessed {
                 let hash = hex::decode(&block.hash).map_err(|_| undecodable())?;
-                let confirmations = stored_confirmations(storage, &hash)?;
+                let (confirmations, read) = stored_confirmations(storage, &hash)?;
+                // After a snapshot, a settlement written since is counted
+                // with its journal record, as the wallet counted it when
+                // it was written.
+                if !journal {
+                    bytes += read;
+                }
                 if !confirmations.is_empty() {
                     ledger.restore_settlement(&block, &confirmations)?;
                 }
@@ -438,27 +463,29 @@ fn replay<S: StorageBackend>(
             ledger.prune(&account);
         } else if journal {
             if let Some(written) = storage.get(&journal_key(sequence))? {
-                apply_journal(storage, ledger, &written)?;
+                bytes += apply_journal(storage, ledger, &written)?;
             }
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Apply again a record written after the snapshot. `written` is the
 /// key it was written under (without the record index, for records in
-/// several parts).
+/// several parts). Returns about how many bytes of records it read.
 fn apply_journal<S: StorageBackend>(
     storage: &S,
     ledger: &mut Ledger,
     written: &[u8],
-) -> Result<(), ArxiaError> {
+) -> Result<u64, ArxiaError> {
     let after = |prefix: &[u8]| written.strip_prefix(prefix);
+    let mut bytes = 0u64;
     if let Some(hash) = after(SETTLEMENT_PREFIX) {
         // A settlement for a block not stored (yet) is restored with the
         // block, if it comes.
         if let Some(block) = find_block(storage, ledger, &hex::encode(hash))? {
-            let confirmations = stored_confirmations(storage, hash)?;
+            let (confirmations, read) = stored_confirmations(storage, hash)?;
+            bytes += read;
             ledger.restore_settlement(&block, &confirmations)?;
             ledger.prune(&block.account);
         }
@@ -471,14 +498,17 @@ fn apply_journal<S: StorageBackend>(
         }
     } else if after(BATCH_PREFIX).is_some() {
         let record = storage.get(written)?.ok_or_else(undecodable)?;
+        bytes += record.len() as u64;
         let certificate = BatchCertificate::from_bytes(&record).map_err(|_| undecodable())?;
         ledger.restore_batch(&certificate)?;
     } else if after(ISSUANCE_PREFIX).is_some() {
         let record = storage.get(written)?.ok_or_else(undecodable)?;
+        bytes += record.len() as u64;
         let certificate = IssuanceCertificate::from_bytes(&record).map_err(|_| undecodable())?;
         ledger.add_issuance(&certificate)?;
     } else if after(PQ_ISSUANCE_PREFIX).is_some() {
         let record = storage.get(written)?.ok_or_else(undecodable)?;
+        bytes += record.len() as u64;
         let certificate = PqIssuanceCertificate::from_bytes(&record).map_err(|_| undecodable())?;
         ledger.add_pq_issuance(&certificate)?;
     } else if after(RESERVE_PREFIX).is_some() {
@@ -486,10 +516,58 @@ fn apply_journal<S: StorageBackend>(
     } else {
         return Err(undecodable());
     }
-    Ok(())
+    Ok(bytes)
 }
 
 impl<S: StorageBackend> DurableWallet<S> {
+    /// The signing seed held in `storage`, read without opening the
+    /// ledger: for what needs only the device's identity (its account
+    /// key, its witness keys). Opening replays the stored history
+    /// under the configuration given, and history accepted under
+    /// another one may not replay (a settled block whose account's
+    /// earlier blocks were never held needs the witness set), so the
+    /// identity must not depend on it.
+    ///
+    /// `None` when opening would write: no wallet yet, or a seed in
+    /// clear that `passphrase` would seal. Reads only.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageFault::SeedLocked`] if the seed is sealed and no
+    ///   passphrase is given.
+    /// - [`StorageFault::SeedPassphrase`] if the passphrase does not
+    ///   open the sealed seed.
+    /// - [`StorageFault::RecordUndecodable`] if the seed record does
+    ///   not decode.
+    /// - Any backend error.
+    pub fn stored_seed(
+        storage: &S,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Option<[u8; 32]>, ArxiaError> {
+        let Some(bytes) = storage.get(SEED_KEY)? else {
+            return Ok(None);
+        };
+        if sealed::is_sealed(&bytes) {
+            let passphrase = passphrase.ok_or(ArxiaError::Storage {
+                fault: StorageFault::SeedLocked,
+            })?;
+            return sealed::open_seed(&bytes, passphrase)
+                .map(Some)
+                .map_err(|error| match error {
+                    SealError::Passphrase => ArxiaError::Storage {
+                        fault: StorageFault::SeedPassphrase,
+                    },
+                    SealError::Malformed | SealError::Parameters => undecodable(),
+                });
+        }
+        if passphrase.is_some() {
+            return Ok(None);
+        }
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| undecodable())
+    }
+
     /// Open the wallet held in `storage`, creating a new one if the
     /// storage holds none.
     ///
@@ -643,27 +721,28 @@ impl<S: StorageBackend> DurableWallet<S> {
         // wrong with it (not authentic, another configuration, a record
         // after it the ledger refuses) and the wallet is rebuilt from the
         // whole history instead.
-        let mut built: Option<(Ledger, u64)> = None;
+        let mut built: Option<(Ledger, u64, u64)> = None;
         if let Some((at, payload)) = read_snapshot(&storage, &mac_key, &fingerprint)? {
             stored_blocks = stored_blocks.max(at);
             let mut ledger = config.clone().ledger();
             ledger.keep_bodies(false);
             if ledger.restore_snapshot(&payload).is_ok() {
                 drop(payload);
-                if replay(&storage, &mut ledger, at, stored_blocks, witnessed, true).is_ok() {
-                    built = Some((ledger, at));
+                if let Ok(bytes) = replay(&storage, &mut ledger, at, stored_blocks, witnessed, true)
+                {
+                    built = Some((ledger, at, bytes));
                 }
             }
         }
-        let (ledger, snapshot_at) = match built {
-            Some((ledger, at)) => (ledger, Some(at)),
+        let (ledger, snapshot_at, replay_bytes) = match built {
+            Some((ledger, at, bytes)) => (ledger, Some(at), bytes),
             None => {
                 let mut ledger = config.ledger();
                 // The bodies stay on storage (see `Ledger::keep_bodies`).
                 ledger.keep_bodies(false);
                 restore_certificates(&storage, &mut ledger, witnessed, issued)?;
-                replay(&storage, &mut ledger, 0, stored_blocks, witnessed, false)?;
-                (ledger, None)
+                let bytes = replay(&storage, &mut ledger, 0, stored_blocks, witnessed, false)?;
+                (ledger, None, bytes)
             }
         };
         let mut wallet = Wallet::from_ledger(&seed, ledger);
@@ -699,6 +778,7 @@ impl<S: StorageBackend> DurableWallet<S> {
             snapshot_at,
             fingerprint,
             opened_from: snapshot_at,
+            replay_bytes,
         })
     }
 
@@ -878,12 +958,14 @@ impl<S: StorageBackend> DurableWallet<S> {
         self.ready()?;
         self.wallet.ingest_reserve_certificate(certificate)?;
         let mut entry = None;
+        let mut bytes = 0;
         let outcome = (|| {
             let account = hex::decode(certificate.account()).map_err(ArxiaError::HexDecode)?;
             let mut written = RESERVE_PREFIX.to_vec();
             written.extend_from_slice(&account);
             entry = self.journal_entry(&written);
             let records = certificate.to_records()?;
+            bytes = records.iter().map(Vec::len).sum();
             let keys: Vec<Vec<u8>> = (0..records.len())
                 .map(|index| {
                     let mut key = RESERVE_PREFIX.to_vec();
@@ -908,7 +990,7 @@ impl<S: StorageBackend> DurableWallet<S> {
             self.reopen_required = true;
             return outcome;
         }
-        self.journaled(&entry);
+        self.journaled(&entry, bytes);
         let (_funding, opening, reserve) = certificate.blocks();
         self.ingest(opening)?;
         self.ingest(reserve)
@@ -949,6 +1031,7 @@ impl<S: StorageBackend> DurableWallet<S> {
         let kept = self.wallet.ingest_settlement_kept(block, confirmations)?;
         self.wallet.prune(&block.account);
         let mut entry = None;
+        let mut bytes = 0;
         let outcome = (|| {
             let hash = hex::decode(&block.hash).map_err(ArxiaError::HexDecode)?;
             let mut written = SETTLEMENT_PREFIX.to_vec();
@@ -965,6 +1048,7 @@ impl<S: StorageBackend> DurableWallet<S> {
                     (key, confirmation.to_record())
                 })
                 .collect();
+            bytes = entries.iter().map(|(_, value)| value.len()).sum();
             let mut batch: Vec<BatchOp<'_>> = entries
                 .iter()
                 .map(|(key, value)| BatchOp::Put { key, value })
@@ -978,7 +1062,7 @@ impl<S: StorageBackend> DurableWallet<S> {
             self.reopen_required = true;
             return outcome;
         }
-        self.journaled(&entry);
+        self.journaled(&entry, bytes);
         Ok(())
     }
 
@@ -1041,7 +1125,7 @@ impl<S: StorageBackend> DurableWallet<S> {
             self.reopen_required = true;
             return Err(error);
         }
-        self.journaled(&entry);
+        self.journaled(&entry, value.len());
         Ok(())
     }
 
@@ -1179,11 +1263,15 @@ impl<S: StorageBackend> DurableWallet<S> {
     /// Write one accepted block. On failure the wallet stops accepting
     /// work: memory is ahead of storage until the wallet is reopened.
     fn persist(&mut self, block: &Block) -> Result<(), ArxiaError> {
-        let outcome = to_compact_bytes(block)
-            .and_then(|record| self.storage.put(&block_key(self.stored_blocks), &record));
+        let outcome = to_compact_bytes(block).and_then(|record| {
+            self.storage
+                .put(&block_key(self.stored_blocks), &record)
+                .map(|()| record.len())
+        });
         match outcome {
-            Ok(()) => {
+            Ok(bytes) => {
                 self.stored_blocks += 1;
+                self.replay_bytes += bytes as u64;
                 self.checkpoint_if_due();
                 Ok(())
             }
@@ -1243,6 +1331,7 @@ impl<S: StorageBackend> DurableWallet<S> {
         batch.extend(covered.iter().map(|key| BatchOp::Delete { key }));
         self.storage.apply_batch(&batch)?;
         self.snapshot_at = Some(at);
+        self.replay_bytes = 0;
         Ok(())
     }
 
@@ -1253,17 +1342,27 @@ impl<S: StorageBackend> DurableWallet<S> {
         self.opened_from
     }
 
+    /// About how many bytes of records the next open would replay after
+    /// the snapshot (all of them, without one). A snapshot is taken once
+    /// it reaches [`SNAPSHOT_BYTES`].
+    pub fn replay_bytes(&self) -> u64 {
+        self.replay_bytes
+    }
+
     /// The sequence the snapshot held on storage was taken at, if there
     /// is one this wallet uses.
     pub fn snapshot_at(&self) -> Option<u64> {
         self.snapshot_at
     }
 
-    /// Take a snapshot if [`SNAPSHOT_EVERY`] records were written since
-    /// the last one. A failure is not the caller's: the records are
-    /// durable, and the snapshot held stays valid.
+    /// Take a snapshot if [`SNAPSHOT_EVERY`] records, or
+    /// [`SNAPSHOT_BYTES`] of them, were written since the last one. A
+    /// failure is not the caller's: the records are durable, and the
+    /// snapshot held stays valid.
     fn checkpoint_if_due(&mut self) {
-        if self.stored_blocks - self.snapshot_at.unwrap_or(0) >= SNAPSHOT_EVERY {
+        if self.stored_blocks - self.snapshot_at.unwrap_or(0) >= SNAPSHOT_EVERY
+            || self.replay_bytes >= SNAPSHOT_BYTES
+        {
             let _ = self.checkpoint();
         }
     }
@@ -1275,12 +1374,15 @@ impl<S: StorageBackend> DurableWallet<S> {
             .map(|_| (journal_key(self.stored_blocks), written.to_vec()))
     }
 
-    /// After a write that carried `entry`: its sequence number is taken.
-    fn journaled(&mut self, entry: &Option<(Vec<u8>, Vec<u8>)>) {
+    /// After a write of `bytes` that carried `entry`: its sequence
+    /// number is taken. Without an entry (no snapshot yet) the bytes
+    /// still count, towards the first one.
+    fn journaled(&mut self, entry: &Option<(Vec<u8>, Vec<u8>)>, bytes: usize) {
+        self.replay_bytes += bytes as u64;
         if entry.is_some() {
             self.stored_blocks += 1;
-            self.checkpoint_if_due();
         }
+        self.checkpoint_if_due();
     }
 
     /// The confirmations that settled the block with this hash, read from

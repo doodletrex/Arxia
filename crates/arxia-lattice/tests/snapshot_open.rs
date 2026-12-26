@@ -263,3 +263,115 @@ fn a_snapshot_under_another_configuration_is_not_used() {
         DurableWallet::open_with_config(copy(&run.witness, true), run.config.clone()).unwrap();
     assert!(own.opened_from_snapshot().is_some());
 }
+
+/// A witness that heard only Alice's second payment holds a settled
+/// block whose account's earlier blocks it never had. Under the
+/// network's configuration that replays (the settlement is restored
+/// first); under the default one it does not. The device's identity
+/// must still be readable, without opening the ledger.
+#[test]
+fn the_seed_is_read_without_the_ledger_a_late_witness_cannot_replay_without_witnesses() {
+    let issuer = SigningKey::from_bytes(&[200; 32]);
+    let (config, _roster) = config(&issuer, 1);
+    let mut alice =
+        DurableWallet::open_with_entropy(MemoryStorage::default(), config.clone(), || [1; 32])
+            .unwrap();
+    let mut certificate = IssuanceCertificate::new(alice.id(), 10_000 * ARX).unwrap();
+    certificate
+        .sign(config.issuance.as_ref().unwrap(), &issuer)
+        .unwrap();
+    alice.open_certified(&certificate).unwrap();
+    let bob = arxia_lattice::chain::AccountChain::from_seed(&[2; 32])
+        .id()
+        .to_string();
+    let open = |seed: u8| {
+        Witness::new(
+            DurableWallet::open_with_entropy(MemoryStorage::default(), config.clone(), || {
+                [seed; 32]
+            })
+            .unwrap(),
+        )
+    };
+    let mut early: Vec<Witness<MemoryStorage>> = SEEDS[..3].iter().map(|s| open(*s)).collect();
+    let late = open(SEEDS[3]);
+
+    // The first payment: the late witness hears nothing of it.
+    let first = alice.send(&bob, ARX).unwrap();
+    let bundle = alice.delta_bundle(&first);
+    let confirmations: Vec<WitnessConfirmation> = early
+        .iter_mut()
+        .map(|w| {
+            let (heard, _) = w.ingest_bundle(&bundle).unwrap();
+            w.confirm(&heard).unwrap()
+        })
+        .collect();
+    alice.ingest_settlement(&first, &confirmations).unwrap();
+
+    // The second: the late witness learns it is settled, as a peer
+    // passes on the block and its confirmations.
+    let second = alice.send(&bob, ARX).unwrap();
+    let bundle = alice.delta_bundle(&second);
+    let confirmations: Vec<WitnessConfirmation> = early
+        .iter_mut()
+        .map(|w| {
+            let (heard, _) = w.ingest_bundle(&bundle).unwrap();
+            w.confirm(&heard).unwrap()
+        })
+        .collect();
+    let mut late_wallet = late.into_wallet();
+    late_wallet
+        .ingest_settlement(&second, &confirmations)
+        .unwrap();
+    late_wallet.ingest(&second).unwrap();
+    let storage = late_wallet.into_storage();
+
+    let opened = DurableWallet::open_with_config(copy(&storage, true), config.clone()).unwrap();
+    assert!(opened.chain().is_empty());
+    assert!(
+        DurableWallet::open(copy(&storage, true)).is_err(),
+        "the default configuration cannot restore the settlement"
+    );
+    assert_eq!(
+        DurableWallet::stored_seed(&storage, None).unwrap(),
+        Some([SEEDS[3]; 32])
+    );
+    assert_eq!(
+        DurableWallet::<MemoryStorage>::stored_seed(&MemoryStorage::default(), None).unwrap(),
+        None
+    );
+}
+
+/// Under a post-quantum roster a payment's settlement is about 10 KB of
+/// signatures, which an open verifies again for every record after the
+/// snapshot. The wallet snapshots by bytes too, so an open replays at
+/// most about `SNAPSHOT_BYTES` and one payment, whenever it happens
+/// (phase 13: on the phone, 64 records took up to 3 s at every open).
+#[test]
+fn an_open_replays_at_most_about_snapshot_bytes() {
+    use arxia_lattice::durable::SNAPSHOT_BYTES;
+    let one_payment = 16 * 1024;
+    for n in [5, 13, 21, 40] {
+        let run = run(n);
+        for storage in [&run.witness, &run.bob] {
+            let opened =
+                DurableWallet::open_with_config(copy(storage, true), run.config.clone()).unwrap();
+            println!(
+                "after {n} payments: open from {:?} replays {} B (full replay {} B)",
+                opened.opened_from_snapshot(),
+                opened.replay_bytes(),
+                DurableWallet::open_with_config(copy(storage, false), run.config.clone())
+                    .unwrap()
+                    .replay_bytes()
+            );
+            assert!(
+                opened.replay_bytes() < SNAPSHOT_BYTES + one_payment,
+                "after {n} payments the open replayed {} bytes",
+                opened.replay_bytes()
+            );
+            let full =
+                DurableWallet::open_with_config(copy(storage, false), run.config.clone()).unwrap();
+            assert!(full.replay_bytes() >= opened.replay_bytes());
+            assert_eq!(state(&opened), state(&full));
+        }
+    }
+}

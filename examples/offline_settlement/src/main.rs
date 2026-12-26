@@ -26,6 +26,7 @@
 //! offline_settlement receive  --data DIR --network NET --in BUNDLE [--confirmation FILE]...
 //! offline_settlement settle   --data DIR --network NET --in BUNDLE --confirmation FILE...
 //! offline_settlement balance  --data DIR --network NET
+//! offline_settlement stats    --data DIR --network NET   (JSON: open time, snapshot, ledger counts)
 //! ```
 //!
 //! Passing on what a device has learned, so that a double spend seen
@@ -159,7 +160,7 @@ use arxia_lattice::roster::{PqPolicy, RosterBody, RosterCertificate, RosterChain
 use arxia_lattice::witness::WitnessConfirmation;
 use arxia_lattice::{
     BlockType, DurableWallet, EquivocationProof, IssuanceCertificate, IssuancePolicy,
-    PqIssuanceCertificate, ReserveCertificate, WalletConfig,
+    PqIssuanceCertificate, ReserveCertificate, Wallet, WalletConfig,
 };
 use arxia_storage_redb::RedbStorage;
 use ed25519_dalek::{Signer, SigningKey};
@@ -394,6 +395,22 @@ fn open_wallet(data: &str, config: WalletConfig, seed: Option<[u8; 32]>) -> Outc
     })
 }
 
+/// The device's signing seed, made (from `seed`, or at random) if it
+/// has none. The ledger is not opened: the identity must not depend on
+/// a replay under the right configuration (see
+/// `DurableWallet::stored_seed`).
+fn identity(data: &str, seed: Option<[u8; 32]>) -> Outcome<[u8; 32]> {
+    let held = DurableWallet::stored_seed(&database(data)?, passphrase()?.as_deref())?;
+    match held {
+        Some(held) => Ok(held),
+        // Nothing to replay yet, or a clear seed to seal: open (and
+        // write) under the default configuration.
+        None => Ok(open_wallet(data, WalletConfig::default(), seed)?
+            .wallet()
+            .seed()),
+    }
+}
+
 fn database(data: &str) -> Outcome<RedbStorage> {
     fs::create_dir_all(data)?;
     Ok(RedbStorage::open(Path::new(data).join("wallet.redb"))?)
@@ -445,13 +462,13 @@ fn certify(flags: &Flags) -> Outcome<()> {
 
 fn init(flags: &Flags) -> Outcome<()> {
     let seed = flags.optional("seed")?.map(key_from_hex).transpose()?;
-    let wallet = open_wallet(flags.one("data")?, WalletConfig::default(), seed)?;
+    let held = identity(flags.one("data")?, seed)?;
     if let Some(seed) = seed {
-        if wallet.wallet().seed() != seed {
+        if held != seed {
             return Err("this device already holds a different seed".into());
         }
     }
-    println!("{}", wallet.id());
+    println!("{}", Wallet::from_seed(&held, WalletConfig::default()).id());
     Ok(())
 }
 
@@ -695,6 +712,35 @@ fn settle(flags: &Flags) -> Outcome<()> {
 fn balance(flags: &Flags) -> Outcome<()> {
     let (wallet, _network) = device(flags)?;
     println!("{}", wallet.balance());
+    Ok(())
+}
+
+/// How the wallet opened and what its ledger holds in memory (phase 12:
+/// the soak test reads it).
+fn stats(flags: &Flags) -> Outcome<()> {
+    let started = std::time::Instant::now();
+    let (wallet, _network) = device(flags)?;
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let counts = wallet.wallet().ledger().counts();
+    println!(
+        "{}",
+        serde_json::json!({
+            "open_ms": open_ms,
+            "opened_from_snapshot": wallet.opened_from_snapshot(),
+            "snapshot_at": wallet.snapshot_at(),
+            "replay_bytes": wallet.replay_bytes(),
+            "balance": wallet.balance(),
+            "own_chain": wallet.chain().len(),
+            "accounts": counts.accounts,
+            "blocks": counts.blocks,
+            "unreceived_sends": counts.unreceived_sends,
+            "received_sends": counts.received_sends,
+            "settlements": counts.settlements,
+            "settlement_confirmations": counts.settlement_confirmations,
+            "batches": counts.batches,
+            "issuances": counts.issuances,
+        })
+    );
     Ok(())
 }
 
@@ -1138,8 +1184,7 @@ fn roster_show(flags: &Flags) -> Outcome<()> {
 /// post-quantum roster certificate. It is derived from the device's
 /// seed, so there is no second secret to keep.
 fn pq_key(flags: &Flags) -> Outcome<()> {
-    let wallet = open_wallet(flags.one("data")?, WalletConfig::default(), None)?;
-    let seed = arxia_lattice::witness::pq_seed(&wallet.wallet().seed());
+    let seed = arxia_lattice::witness::pq_seed(&identity(flags.one("data")?, None)?);
     println!("{}", hex::encode(arxia_crypto::ml_dsa::public_key(&seed)));
     Ok(())
 }
@@ -1585,6 +1630,7 @@ pub fn run(args: &[String]) -> Outcome<()> {
         "receive" => receive(&flags),
         "settle" => settle(&flags),
         "balance" => balance(&flags),
+        "stats" => stats(&flags),
         "proofs" => proofs(&flags),
         "ingest" => ingest(&flags),
         "attest" => attest(&flags),
